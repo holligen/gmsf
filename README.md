@@ -11,9 +11,7 @@
    /\____/                        
    \_/__/                         
 ```
-**Build production-grade, cross-platform Go microservices without boilerplate, reflection magic, or CGO headaches.**
-
-A Go microservices framework for building services that run as native OS daemons out of the box—complete with lifecycle management and a modular utility SDK. Allowing developers to shift focus towards mission critical business logic.
+**Build production-grade, cross-platform Go microservices. Allowing developers to shift focus towards mission critical business logic.**
 
 `gmsf` (`github.com/holligen/gmsf`) combines a **deterministic service lifecycle kernel**, **native Windows / Linux / macOS daemon hosting**, and a **modular pure-Go toolkit** (HTTP/S, gRPC, Kafka, cron/interval schedulers, typed hot-reload config, structured `slog` logging, health probes, Prometheus/OTel hooks, resilience primitives, and an in-process test harness).
 
