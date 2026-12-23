@@ -11,7 +11,7 @@
    /\____/                        
    \_/__/                         
 ```
-**Build production-grade, cross-platform Go microservices. Allowing developers to shift focus towards mission critical business logic.**
+**Build production-grade, cross-platform Go microservices. Shift focus towards mission critical business logic.**
 
 `gmsf` (`github.com/holligen/gmsf`) combines a **deterministic service lifecycle kernel**, **native Windows / Linux / macOS daemon hosting**, and a **modular pure-Go toolkit** (HTTP/S, gRPC, Kafka, cron/interval schedulers, typed hot-reload config, structured `slog` logging, health probes, Prometheus/OTel hooks, resilience primitives, and an in-process test harness).
 
