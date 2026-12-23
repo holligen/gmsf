@@ -1,0 +1,17 @@
+service_name: config-logging-demo
+heartbeat: 2s
+log:
+  level: info
+  console:
+    enabled: true
+    format: text
+  file:
+    enabled: false
+    path: ./logs/config-logging.log
+    format: json
+    rotation:
+      enabled: true
+      max_size_mb: 10
+      max_age_days: 7
+      max_backups: 3
+      compress: true
