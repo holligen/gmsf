@@ -2,11 +2,14 @@ package logging
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +62,13 @@ func computeMaxBytes(cfg RotationConfig) int64 {
 	maxSizeMB := cfg.MaxSizeMB
 	if cfg.Enabled && maxSizeMB <= 0 {
 		maxSizeMB = defaultMaxSizeMB
+	}
+	if maxSizeMB <= 0 {
+		return 0
+	}
+	const maxSafeMB = math.MaxInt64 / (1024 * 1024)
+	if int64(maxSizeMB) > maxSafeMB {
+		return math.MaxInt64
 	}
 	return int64(maxSizeMB) * 1024 * 1024
 }
@@ -156,7 +166,7 @@ func (w *rotatingWriter) rotateLocked() error {
 	}
 
 	ts := w.now()
-	backupPath := w.backupName(ts)
+	backupPath := w.uniqueBackupName(ts)
 	if err := os.Rename(w.path, backupPath); err != nil && !os.IsNotExist(err) {
 		// Re-open the original file so logging does not silently drop on rename error.
 		_ = w.openExistingOrNew()
@@ -207,17 +217,41 @@ func (w *rotatingWriter) runMaintLoop(path string, done chan struct{}) {
 	}
 }
 
-func (w *rotatingWriter) backupName(t time.Time) string {
+func (w *rotatingWriter) backupName(t time.Time, seq int) string {
 	dir := filepath.Dir(w.path)
 	base := filepath.Base(w.path)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
-	return filepath.Join(dir, fmt.Sprintf("%s-%s%s", stem, t.Format(backupTimeFormat), ext))
+	if seq <= 0 {
+		return filepath.Join(dir, fmt.Sprintf("%s-%s%s", stem, t.Format(backupTimeFormat), ext))
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s-%s-%d%s", stem, t.Format(backupTimeFormat), seq, ext))
+}
+
+func (w *rotatingWriter) uniqueBackupName(t time.Time) string {
+	for seq := 0; seq < 10_000; seq++ {
+		candidate := w.backupName(t, seq)
+		if !pathOrGzExists(candidate) {
+			return candidate
+		}
+	}
+	return w.backupName(t, 10_000)
+}
+
+func pathOrGzExists(path string) bool {
+	if _, err := os.Lstat(path); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if _, err := os.Lstat(path + ".gz"); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	return false
 }
 
 type backupFile struct {
 	path      string
 	timestamp time.Time
+	seq       int
 }
 
 func cleanupBackups(logPath string, cfg RotationConfig, now time.Time) {
@@ -230,8 +264,11 @@ func cleanupBackups(logPath string, cfg RotationConfig, now time.Time) {
 		return
 	}
 
-	// Sort newest first.
+	// Sort newest first (tie-breaking equal timestamps by higher collision sequence).
 	sort.Slice(backups, func(i, j int) bool {
+		if backups[i].timestamp.Equal(backups[j].timestamp) {
+			return backups[i].seq > backups[j].seq
+		}
 		return backups[i].timestamp.After(backups[j].timestamp)
 	})
 
@@ -289,16 +326,35 @@ func listBackups(logPath string) ([]backupFile, error) {
 		default:
 			continue
 		}
-		t, err := time.Parse(backupTimeFormat, tsStr)
-		if err != nil {
+		t, seq, ok := parseBackupTimestamp(tsStr)
+		if !ok {
 			continue
 		}
 		backups = append(backups, backupFile{
 			path:      filepath.Join(dir, name),
 			timestamp: t,
+			seq:       seq,
 		})
 	}
 	return backups, nil
+}
+
+func parseBackupTimestamp(raw string) (time.Time, int, bool) {
+	if t, err := time.Parse(backupTimeFormat, raw); err == nil {
+		return t, 0, true
+	}
+	if len(raw) > len(backupTimeFormat)+1 && raw[len(backupTimeFormat)] == '-' {
+		t, err := time.Parse(backupTimeFormat, raw[:len(backupTimeFormat)])
+		if err != nil {
+			return time.Time{}, 0, false
+		}
+		seq, err := strconv.Atoi(raw[len(backupTimeFormat)+1:])
+		if err != nil || seq <= 0 {
+			return time.Time{}, 0, false
+		}
+		return t, seq, true
+	}
+	return time.Time{}, 0, false
 }
 
 func compressFile(src string) error {

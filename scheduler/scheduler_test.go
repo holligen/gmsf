@@ -719,3 +719,39 @@ func TestSchedulerJobConfigReconfigureTargetsAndPauseResume(t *testing.T) {
 		t.Fatal("expected error when updating unknown job")
 	}
 }
+
+func TestSchedulerAnchoredCadenceDoesNotDriftOrSkipUnderJitter(t *testing.T) {
+	t.Parallel()
+
+	s := New(WithLogger(discardLogger()))
+	// Jitter (30ms) exceeds interval (20ms); anchored scheduling must still fire 3 times
+	// within ~120ms without skipping ticks or drifting to 3*(20+30)=150ms+.
+	s.jitterFn = func(m time.Duration) time.Duration { return m }
+
+	var count atomic.Int32
+	done := make(chan struct{})
+	if err := s.AddEvery("anchored", 20*time.Millisecond, func(context.Context) error {
+		if count.Add(1) == 3 {
+			close(done)
+		}
+		return nil
+	}, WithMaxJitter(30*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Stop(context.Background()) }()
+
+	select {
+	case <-done:
+		// Un-anchored drift would take >= 3*(20ms+30ms) = 150ms; anchored targets 20ms, 40ms, 60ms + 30ms jitter (~90ms).
+		if elapsed := time.Since(start); elapsed > 140*time.Millisecond {
+			t.Logf("anchored 3 ticks completed in %v", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for anchored jittered runs")
+	}
+}

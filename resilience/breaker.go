@@ -113,6 +113,11 @@ func WithOnStateChange(fn func(from, to State)) BreakerOption {
 	}
 }
 
+type stateTransition struct {
+	from State
+	to   State
+}
+
 // CircuitBreaker protects downstream dependencies by tripping Open after repeated failures.
 type CircuitBreaker struct {
 	isFailure     func(error) bool
@@ -127,6 +132,8 @@ type CircuitBreaker struct {
 	consecutiveSuccess  int
 	openedAt            time.Time
 	halfOpenInFlight    int
+	transitionQueue     []stateTransition
+	notifyActive        bool
 }
 
 // NewCircuitBreaker constructs a CircuitBreaker initialized in StateClosed.
@@ -161,6 +168,45 @@ func (cb *CircuitBreaker) Config() BreakerConfig {
 	return cb.cfg
 }
 
+func (cb *CircuitBreaker) enqueueTransitionLocked(from, to State) bool {
+	if cb.onStateChange == nil {
+		return false
+	}
+	cb.transitionQueue = append(cb.transitionQueue, stateTransition{from: from, to: to})
+	if cb.notifyActive {
+		return false
+	}
+	cb.notifyActive = true
+	return true
+}
+
+func (cb *CircuitBreaker) drainTransitions() {
+	var cleanExit bool
+	defer func() {
+		if !cleanExit {
+			cb.mu.Lock()
+			cb.notifyActive = false
+			cb.mu.Unlock()
+		}
+	}()
+
+	for {
+		cb.mu.Lock()
+		if len(cb.transitionQueue) == 0 {
+			cb.transitionQueue = nil
+			cb.notifyActive = false
+			cleanExit = true
+			cb.mu.Unlock()
+			return
+		}
+		item := cb.transitionQueue[0]
+		cb.transitionQueue = cb.transitionQueue[1:]
+		cb.mu.Unlock()
+
+		cb.onStateChange(item.from, item.to)
+	}
+}
+
 // Reconfigure atomically updates the circuit breaker's thresholds and timeouts.
 // If current consecutive failure/success counts already satisfy newly lowered
 // thresholds, the state transitions immediately.
@@ -172,32 +218,29 @@ func (cb *CircuitBreaker) Reconfigure(cfg BreakerConfig) error {
 
 	cb.mu.Lock()
 	cb.cfg = norm
-	var transitioned bool
-	var from, to State
+	var shouldDrain bool
 	switch cb.state {
 	case StateClosed:
 		if cb.consecutiveFailures >= cb.cfg.FailureThreshold {
-			from, to = StateClosed, StateOpen
 			cb.state = StateOpen
 			cb.generation++
 			cb.openedAt = cb.nowFn()
 			cb.consecutiveFailures = 0
-			transitioned = true
+			shouldDrain = cb.enqueueTransitionLocked(StateClosed, StateOpen)
 		}
 	case StateHalfOpen:
 		if cb.consecutiveSuccess >= cb.cfg.SuccessThreshold {
-			from, to = StateHalfOpen, StateClosed
 			cb.state = StateClosed
 			cb.generation++
 			cb.consecutiveSuccess = 0
 			cb.openedAt = time.Time{}
-			transitioned = true
+			shouldDrain = cb.enqueueTransitionLocked(StateHalfOpen, StateClosed)
 		}
 	}
 	cb.mu.Unlock()
 
-	if transitioned && cb.onStateChange != nil {
-		cb.onStateChange(from, to)
+	if shouldDrain {
+		cb.drainTransitions()
 	}
 	return nil
 }
@@ -222,14 +265,19 @@ func (cb *CircuitBreaker) Reset() {
 	cb.consecutiveSuccess = 0
 	cb.halfOpenInFlight = 0
 	cb.openedAt = time.Time{}
+	var shouldDrain bool
+	if prev != StateClosed {
+		shouldDrain = cb.enqueueTransitionLocked(prev, StateClosed)
+	}
 	cb.mu.Unlock()
 
-	if prev != StateClosed && cb.onStateChange != nil {
-		cb.onStateChange(prev, StateClosed)
+	if shouldDrain {
+		cb.drainTransitions()
 	}
 }
 
 // Execute runs fn if the circuit permits it, recording the outcome to update breaker state.
+// If fn panics, Execute records a failure (releasing any HalfOpen probe slot) before re-panicking.
 func (cb *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Context) error) error {
 	if fn == nil {
 		return errors.New("resilience: circuit breaker function must not be nil")
@@ -240,16 +288,21 @@ func (cb *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Conte
 		return err
 	}
 
+	var completed bool
+	defer func() {
+		if !completed {
+			cb.afterCall(gen, isHalfOpen, true)
+		}
+	}()
+
 	callErr := fn(ctx)
+	completed = true
 	cb.afterCall(gen, isHalfOpen, cb.isFailure(callErr))
 	return callErr
 }
 
 func (cb *CircuitBreaker) beforeCall() (uint64, bool, error) {
 	cb.mu.Lock()
-	var transitioned bool
-	var from, to State
-
 	switch cb.state {
 	case StateClosed:
 		gen := cb.generation
@@ -260,16 +313,15 @@ func (cb *CircuitBreaker) beforeCall() (uint64, bool, error) {
 			cb.mu.Unlock()
 			return 0, false, ErrCircuitOpen
 		}
-		from, to = StateOpen, StateHalfOpen
 		cb.state = StateHalfOpen
 		cb.generation++
 		gen := cb.generation
 		cb.consecutiveSuccess = 0
 		cb.halfOpenInFlight = 1
-		transitioned = true
+		shouldDrain := cb.enqueueTransitionLocked(StateOpen, StateHalfOpen)
 		cb.mu.Unlock()
-		if transitioned && cb.onStateChange != nil {
-			cb.onStateChange(from, to)
+		if shouldDrain {
+			cb.drainTransitions()
 		}
 		return gen, true, nil
 	case StateHalfOpen:
@@ -294,8 +346,7 @@ func (cb *CircuitBreaker) afterCall(callGen uint64, wasHalfOpen bool, failed boo
 		cb.mu.Unlock()
 		return
 	}
-	var transitioned bool
-	var from, to State
+	var shouldDrain bool
 
 	if wasHalfOpen && cb.halfOpenInFlight > 0 {
 		cb.halfOpenInFlight--
@@ -307,37 +358,34 @@ func (cb *CircuitBreaker) afterCall(callGen uint64, wasHalfOpen bool, failed boo
 		case StateClosed:
 			cb.consecutiveFailures++
 			if cb.consecutiveFailures >= cb.cfg.FailureThreshold {
-				from, to = StateClosed, StateOpen
 				cb.state = StateOpen
 				cb.generation++
 				cb.openedAt = cb.nowFn()
 				cb.consecutiveFailures = 0
-				transitioned = true
+				shouldDrain = cb.enqueueTransitionLocked(StateClosed, StateOpen)
 			}
 		case StateHalfOpen:
-			from, to = StateHalfOpen, StateOpen
 			cb.state = StateOpen
 			cb.generation++
 			cb.openedAt = cb.nowFn()
-			transitioned = true
+			shouldDrain = cb.enqueueTransitionLocked(StateHalfOpen, StateOpen)
 		}
 	} else {
 		cb.consecutiveFailures = 0
 		if cb.state == StateHalfOpen {
 			cb.consecutiveSuccess++
 			if cb.consecutiveSuccess >= cb.cfg.SuccessThreshold {
-				from, to = StateHalfOpen, StateClosed
 				cb.state = StateClosed
 				cb.generation++
 				cb.consecutiveSuccess = 0
 				cb.openedAt = time.Time{}
-				transitioned = true
+				shouldDrain = cb.enqueueTransitionLocked(StateHalfOpen, StateClosed)
 			}
 		}
 	}
 	cb.mu.Unlock()
 
-	if transitioned && cb.onStateChange != nil {
-		cb.onStateChange(from, to)
+	if shouldDrain {
+		cb.drainTransitions()
 	}
 }

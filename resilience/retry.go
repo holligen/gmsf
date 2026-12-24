@@ -64,6 +64,8 @@ func (c RetryConfig) normalized() RetryConfig {
 	if c.MaxAttempts <= 0 {
 		c.MaxAttempts = def.MaxAttempts
 	}
+	origInitial := c.InitialInterval
+	origMax := c.MaxInterval
 	if c.InitialInterval <= 0 {
 		c.InitialInterval = def.InitialInterval
 	}
@@ -71,7 +73,11 @@ func (c RetryConfig) normalized() RetryConfig {
 		c.MaxInterval = def.MaxInterval
 	}
 	if c.MaxInterval < c.InitialInterval {
-		c.MaxInterval = c.InitialInterval
+		if origInitial <= 0 && origMax > 0 {
+			c.InitialInterval = c.MaxInterval
+		} else {
+			c.MaxInterval = c.InitialInterval
+		}
 	}
 	if c.Multiplier <= 0 {
 		c.Multiplier = def.Multiplier
@@ -259,15 +265,30 @@ func doValueWith[T any](ctx context.Context, cfg RetryConfig, retryIf func(error
 
 func backoffDelay(cfg RetryConfig, attempt int) time.Duration {
 	scaled := float64(cfg.InitialInterval) * math.Pow(cfg.Multiplier, float64(attempt))
-	if scaled > float64(cfg.MaxInterval) || math.IsInf(scaled, 0) || math.IsNaN(scaled) {
+	if scaled > float64(cfg.MaxInterval) || math.IsInf(scaled, 0) || math.IsNaN(scaled) || scaled < 0 {
 		scaled = float64(cfg.MaxInterval)
 	}
 	delay := time.Duration(scaled)
 	if cfg.Jitter > 0 && delay > 0 {
 		maxJ := int64(float64(delay) * cfg.Jitter)
 		if maxJ > 0 {
-			delay += time.Duration(rand.Int64N(maxJ))
+			// Keep jittered backoff strictly within [0, cfg.MaxInterval] without
+			// collapsing random de-correlation once delay reaches MaxInterval.
+			base := delay
+			if int64(cfg.MaxInterval)-int64(base) < maxJ {
+				base = cfg.MaxInterval - time.Duration(maxJ)
+				if base < 0 {
+					base = 0
+					maxJ = int64(cfg.MaxInterval)
+				}
+			}
+			if maxJ > 0 {
+				delay = base + time.Duration(rand.Int64N(maxJ))
+			}
 		}
+	}
+	if delay > cfg.MaxInterval {
+		delay = cfg.MaxInterval
 	}
 	return delay
 }

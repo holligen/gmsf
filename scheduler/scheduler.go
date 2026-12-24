@@ -542,14 +542,25 @@ func (s *Scheduler) runJobLoop(j *Job) {
 		}
 	}
 
+	var anchor time.Time
 	for {
 		enabled, sched, maxJitter := j.snapshot()
 		var next time.Time
 		now := s.nowFn().In(s.loc)
 		if enabled && sched != nil {
-			next = sched.Next(now)
+			base := now
+			if !anchor.IsZero() {
+				base = anchor
+			}
+			next = sched.Next(base)
+			// Re-anchor to now if the clock jumped or execution fell behind by more than
+			// the jitter window (e.g., process suspend) so stale catch-up bursts do not fire.
+			if !next.IsZero() && !anchor.IsZero() && now.Sub(next) > maxJitter+time.Second {
+				next = sched.Next(now)
+			}
 		}
 		if !enabled || next.IsZero() {
+			anchor = time.Time{}
 			s.logger.Debug("job schedule exhausted or paused", "component", s.name, "job", j.name)
 			select {
 			case <-s.stopCh:
@@ -560,7 +571,9 @@ func (s *Scheduler) runJobLoop(j *Job) {
 		}
 
 		wait := next.Sub(now)
-		if wait <= 0 {
+		if wait < 0 {
+			wait = 0
+		} else if wait == 0 && anchor.IsZero() {
 			// Guard against custom Schedule implementations returning non-future times.
 			wait = time.Millisecond
 		}
@@ -575,6 +588,7 @@ func (s *Scheduler) runJobLoop(j *Job) {
 			return
 		case <-j.rescheduleCh:
 			timer.Stop()
+			anchor = time.Time{}
 			continue
 		case <-timer.C:
 		}
@@ -584,8 +598,10 @@ func (s *Scheduler) runJobLoop(j *Job) {
 		case <-s.stopCh:
 			return
 		case <-j.rescheduleCh:
+			anchor = time.Time{}
 			continue
 		default:
+			anchor = next
 			s.triggerJob(j)
 		}
 	}

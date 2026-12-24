@@ -60,7 +60,7 @@ type HealthChecker interface {
 2. **Start:** Call `Start(startCtx)` sequentially in registration order (`0..n-1`). If component `i` returns an error, stop already-started components `i-1..0` in reverse order and return a joined error.
 3. **Ready:** Mark readiness healthy (Slice 3+) and notify the active OS host (Slice 2+: `systemd` `READY=1`, Windows SCM `svc.Running`).
 4. **Run:** Wait for `ctx.Done()`, OS termination signal (`SIGINT`/`SIGTERM`), OS service stop command, or a non-nil error from any `RuntimeErrorer.Err()`.
-5. **Drain & Stop:** Mark readiness unhealthy → notify OS host (`STOPPING=1` / `svc.StopPending`) → wait optional `DrainDelay` → call `Stop(stopCtx)` in reverse order (`n-1..0`) bounded by `ShutdownTimeout` (default `15s`), aggregating any shutdown errors via `errors.Join`.
+5. **Drain & Stop:** Mark readiness unhealthy → notify OS host (`STOPPING=1` / `svc.StopPending`) → wait optional `DrainDelay` → call `Stop(stopCtx)` in reverse order (`n-1..0`) bounded by shared `ShutdownTimeout` (default `15s`) with a configurable per-step floor (`WithShutdownStepTimeout`, default `2s`) and optional per-component override (`StopTimeoutProvider` / `WithComponentStopTimeout`), aggregating any shutdown errors via `errors.Join`. Duplicate component names fail fast before startup, and rolled-back `HealthChecker`s are unregistered cleanly.
 
 ### Slice 1 → Slice 2 Host Seam
 - In **Slice 1**, `app` ships with a default foreground signal host (`signal.NotifyContext` on `SIGINT`, `SIGTERM`).
@@ -85,9 +85,9 @@ Zero third-party service wrappers; platform logic isolated by Go build tags:
 ## 4. Configuration System (`config/` — Slice 1)
 
 Generic, thread-safe configuration manager `Manager[T any]`:
-- **Constructor & Precedence (lowest → highest):** `Load(ctx, defaults, opts...)` merges caller-supplied `defaults T` → config file (**YAML primary** via `gopkg.in/yaml.v3`, JSON supported by extension) → environment variable overrides (`WithEnvPrefix` + `env` struct tags).
+- **Constructor & Precedence (lowest → highest):** `Load(ctx, defaults, opts...)` merges caller-supplied `defaults T` → config file (**YAML primary** via `gopkg.in/yaml.v3`, JSON supported by extension; optional `WithStrictDecoding()` and `WithMaxFileBytes` default 16 MiB) → environment variable overrides (`WithEnvPrefix` + `env` struct tags).
 - **Validation:** If `T` (or `*T`) implements `Validator` (`Validate() error`), `Load` fails fast before returning, and hot-reload rejects invalid updates.
-- **Reads & Projected Sections:** Lock-free atomic snapshot access `Get() T` via `atomic.Pointer[T]`, plus decoupled sub-config projections via `NewSection(mgr, extract) *Section[S]`.
+- **Reads & Projected Sections:** Lock-free atomic snapshot access `Get() T` via `atomic.Pointer[T]` (deep-cloning reference-bearing `T` structs so callers cannot mutate shared snapshots), plus decoupled sub-config projections via `NewSection(mgr, extract) *Section[S]`.
 - **Declarative Hot-Reloading (`Component` + `Reconfigurable[S]`):**
   - `Manager[T]` implements `app.Component` (`Start`/`Stop` manage the file/symlink watcher cleanly) and supports post-bootstrap `SetLogger(*slog.Logger)`.
   - `Bind(mgr, name, extract, target)` subscribes any `Reconfigurable[S]` (`Reconfigure(cfg S) error`) target with automatic diff filtering, `RestartRequired` (`RestartRequiredFields() []string`) warning classification, and last-known-good preservation.
@@ -111,17 +111,17 @@ Fine-grained structured logging built on stdlib `log/slog` with full live reconf
 - Default router: stdlib `http.ServeMux` (method + path wildcards) with pluggable `http.Handler` override.
 - Synchronous `net.Listen` in `Start(ctx)` + background `Serve` / `ServeTLS`; `Shutdown(ctx)` in `Stop(ctx)`.
 - **TLS Cert & Path Hot-Reload (`Reconfigure(Config) error`):** Dynamic cert/key loader via `tls.Config.GetCertificate` supporting both on-disk file swaps and live `CertFile`/`KeyFile` path changes (migrating `fsnotify` directory watches while preserving HTTP/2 ALPN `"h2"`), and reporting listener-bound field edits via `RestartRequiredFields()`.
-- **Hardened Timeouts:** Sensible non-zero defaults for `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`.
-- **Middleware (`middleware/`):** Panic recovery, request ID, structured `slog` access logging, static and dynamic request timeout (`Timeout`, `TimeoutFunc`) and body size limits (`MaxBodyBytes`, `MaxBodyBytesFunc`).
+- **Hardened Timeouts:** Sensible non-zero defaults for `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`; pass negative durations (`httptransport.DisableTimeout` or `"-1s"`) to explicitly disable individual timeouts for SSE/streaming.
+- **Middleware (`middleware/`):** Panic recovery (hijack-aware), unified cross-transport request ID (`logging.WithRequestID`), structured `slog` access logging (`http.Flusher`/`http.Hijacker` preserving), static and dynamic request timeout (`Timeout`, `TimeoutFunc`) and body size limits (`MaxBodyBytes`, `MaxBodyBytesFunc`).
 
 ### 6.2 gRPC (`transport/grpc/` — Slice 5)
 - `google.golang.org/grpc` implementing `app.Component` + `RuntimeErrorer`.
-- Unified unary & stream interceptor chain (recovery, request ID, `slog` logging, OTel hooks).
-- **TLS/mTLS Hot-Reload (`Reconfigure(Config) error`):** Live server cert/key path switching + dynamic `ClientCAFile` and `RequireClientCert` handshake updates via atomic `GetConfigForClient` (preserving `"h2"` ALPN), `grpc.health.v1` synced with `health/`, optional reflection.
+- Unified unary & stream interceptor chain (`RequestID` → `Logging` → custom interceptors → innermost `Recovery`).
+- **TLS/mTLS Hot-Reload (`Reconfigure(Config) error`):** Live server cert/key and `ClientCAFile` disk watching + path switching, dynamic `RequireClientCert` handshake updates via atomic `GetConfigForClient` (preserving `"h2"` ALPN), `grpc.health.v1` synced with `health/` (`codes.NotFound` for unknown service names), optional reflection.
 
 ### 6.3 Kafka (`transport/kafka/` — Slice 6)
 - Pure-Go `github.com/twmb/franz-go/pkg/kgo` (zero CGO).
-- Group consumer (`app.Component` + `RuntimeErrorer`) with `HandlerFunc`, configurable commit policy, bounded worker concurrency, and clean poll drain on `Stop(ctx)`.
+- Group consumer (`app.Component` + `RuntimeErrorer`) with `HandlerFunc`, configurable `CommitPolicy` and `FailurePolicy` (`FailureRetryPartition` pause/seek/backoff default, `FailureStopConsumer`, `FailureSkipAndCommit`), serialized monotonic partition offset commits, rebalance revocation cleanup, bounded worker concurrency, and clean poll drain on `Stop(ctx)`.
 - Producer wrapper with context header propagation and `Flush(ctx)` on `Stop(ctx)`.
 
 ---

@@ -10,18 +10,21 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io"
 	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/holligen/gmsf"
 	"github.com/holligen/gmsf/health"
 	"github.com/holligen/gmsf/middleware"
+	"github.com/holligen/gmsf/observability"
 	httptransport "github.com/holligen/gmsf/transport/http"
 )
 
@@ -291,5 +294,59 @@ func writeSelfSignedCert(t *testing.T, certPath, keyPath, commonName string) {
 	}
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHTTPDisableTimeoutsAndMatchedRoutePreservedOnPanic(t *testing.T) {
+	t.Parallel()
+
+	metrics := observability.NewMetrics(observability.WithDisableGoCollector())
+	cfg := httptransport.DefaultConfig()
+	cfg.Addr = "127.0.0.1:0"
+	cfg.WriteTimeout = httptransport.DisableTimeout
+	cfg.ReadTimeout = -5 * time.Second // any negative value normalizes to DisableTimeout
+
+	srv, err := httptransport.New(
+		cfg,
+		httptransport.WithLogger(slog.New(slog.DiscardHandler)),
+		httptransport.WithMiddleware(
+			observability.HTTPMiddleware(metrics, nil, nil),
+			middleware.Recovery(slog.New(slog.DiscardHandler)),
+		),
+	)
+	if err != nil {
+		t.Fatalf("New with disabled timeouts: %v", err)
+	}
+	if srv.Config().WriteTimeout != httptransport.DisableTimeout || srv.Config().ReadTimeout != httptransport.DisableTimeout {
+		t.Fatalf("expected negative timeouts to normalize to DisableTimeout, got %+v", srv.Config())
+	}
+
+	metrics.RegisterRoutes(srv.Mux())
+	srv.Mux().HandleFunc("GET /orders/{id}", func(http.ResponseWriter, *http.Request) {
+		panic("handler crash")
+	})
+
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Stop(context.Background()) }()
+
+	resp, err := http.Get("http://" + srv.Addr() + "/orders/42")
+	if err != nil {
+		t.Fatalf("GET /orders/42: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", resp.StatusCode)
+	}
+
+	mResp, err := http.Get("http://" + srv.Addr() + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	body, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	if !strings.Contains(string(body), `gmsf_http_requests_total{method="GET",route="/orders/{id}",status="500"} 1`) {
+		t.Fatalf("expected panic 500 metric to preserve matched route \"/orders/{id}\", got:\n%s", string(body))
 	}
 }

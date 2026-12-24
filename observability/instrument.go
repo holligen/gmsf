@@ -1,13 +1,17 @@
 package observability
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -16,6 +20,7 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+	hijacked    bool
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
@@ -36,6 +41,28 @@ func (r *statusRecorder) Write(p []byte) (int, error) {
 		r.wroteHeader = true
 	}
 	return r.ResponseWriter.Write(p)
+}
+
+func (r *statusRecorder) Flush() {
+	if !r.wroteHeader && !r.hijacked {
+		r.status = http.StatusOK
+		r.wroteHeader = true
+	}
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("observability: underlying ResponseWriter does not implement http.Hijacker")
+	}
+	conn, rw, err := hj.Hijack()
+	if err == nil {
+		r.hijacked = true
+	}
+	return conn, rw, err
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter {
@@ -72,6 +99,33 @@ func normalizeRoutePattern(pattern string) string {
 		}
 	}
 	return p
+}
+
+func normalizeGRPCMethod(fullMethod string, unknownService bool) string {
+	if unknownService || !isValidGRPCFullMethod(fullMethod) {
+		return "/unknown"
+	}
+	return fullMethod
+}
+
+func isValidGRPCFullMethod(m string) bool {
+	if len(m) < 4 || len(m) > 256 || m[0] != '/' {
+		return false
+	}
+	slashIdx := strings.IndexByte(m[1:], '/')
+	if slashIdx <= 0 {
+		return false
+	}
+	rest := m[1+slashIdx+1:]
+	if len(rest) == 0 || strings.IndexByte(rest, '/') >= 0 {
+		return false
+	}
+	for i := 0; i < len(m); i++ {
+		if m[i] <= 0x20 || m[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 type routeHolderCtxKey struct{}
@@ -126,21 +180,31 @@ func HTTPMiddleware(m *Metrics, tracer Tracer, prop Propagator) func(http.Handle
 
 			req := r.WithContext(ctx)
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-			next.ServeHTTP(rec, req)
+			var completed bool
+			defer func() {
+				rawPattern := req.Pattern
+				if rawPattern == "" {
+					rawPattern = matchedPattern
+				}
+				route := normalizeRoutePattern(rawPattern)
+				statusCode := rec.status
+				if !completed {
+					if !rec.wroteHeader && !rec.hijacked {
+						statusCode = http.StatusInternalServerError
+					}
+					span.RecordError(fmt.Errorf("http handler panicked (status %d)", statusCode))
+				} else if statusCode >= 500 {
+					span.RecordError(fmt.Errorf("http status %d", statusCode))
+				}
+				span.SetAttributes(
+					Attribute{Key: "http.route", Value: route},
+					Attribute{Key: "http.status_code", Value: statusCode},
+				)
+				m.RecordHTTP(method, route, statusCode, time.Since(start))
+			}()
 
-			rawPattern := req.Pattern
-			if rawPattern == "" {
-				rawPattern = matchedPattern
-			}
-			route := normalizeRoutePattern(rawPattern)
-			if rec.status >= 500 {
-				span.RecordError(fmt.Errorf("http status %d", rec.status))
-			}
-			span.SetAttributes(
-				Attribute{Key: "http.route", Value: route},
-				Attribute{Key: "http.status_code", Value: rec.status},
-			)
-			m.RecordHTTP(method, route, rec.status, time.Since(start))
+			next.ServeHTTP(rec, req)
+			completed = true
 		})
 	}
 }
@@ -167,19 +231,34 @@ func GRPCUnaryInterceptor(m *Metrics, tracer Tracer, prop Propagator) grpc.Unary
 			ctx = prop.Extract(ctx, MetadataCarrier(md))
 		}
 
-		ctx, span := tracer.Start(ctx, info.FullMethod,
+		method := normalizeGRPCMethod(info.FullMethod, false)
+		ctx, span := tracer.Start(ctx, method,
 			Attribute{Key: "rpc.system", Value: "grpc"},
-			Attribute{Key: "rpc.method", Value: info.FullMethod},
+			Attribute{Key: "rpc.method", Value: method},
 		)
 		defer span.End()
 
-		resp, err := handler(ctx, req)
-		code := status.Code(err)
-		if err != nil {
-			span.RecordError(err)
-		}
-		span.SetAttributes(Attribute{Key: "rpc.grpc.status_code", Value: code.String()})
-		m.RecordGRPC(info.FullMethod, "unary", code.String(), time.Since(start))
+		var (
+			resp      any
+			err       error
+			completed bool
+		)
+		defer func() {
+			codeStr := codes.Internal.String()
+			if completed {
+				codeStr = status.Code(err).String()
+				if err != nil {
+					span.RecordError(err)
+				}
+			} else {
+				span.RecordError(errors.New("grpc unary handler panicked"))
+			}
+			span.SetAttributes(Attribute{Key: "rpc.grpc.status_code", Value: codeStr})
+			m.RecordGRPC(method, "unary", codeStr, time.Since(start))
+		}()
+
+		resp, err = handler(ctx, req)
+		completed = true
 		return resp, err
 	}
 }
@@ -214,19 +293,35 @@ func GRPCStreamInterceptor(m *Metrics, tracer Tracer, prop Propagator) grpc.Stre
 			ctx = prop.Extract(ctx, MetadataCarrier(md))
 		}
 
-		ctx, span := tracer.Start(ctx, info.FullMethod,
+		// When grpc.UnknownServiceHandler is configured, grpc passes srv == nil;
+		// normalize unknown methods to "/unknown" to prevent unbounded metric cardinality.
+		method := normalizeGRPCMethod(info.FullMethod, srv == nil)
+		ctx, span := tracer.Start(ctx, method,
 			Attribute{Key: "rpc.system", Value: "grpc"},
-			Attribute{Key: "rpc.method", Value: info.FullMethod},
+			Attribute{Key: "rpc.method", Value: method},
 		)
 		defer span.End()
 
-		err := handler(srv, &wrappedStream{ServerStream: ss, ctx: ctx})
-		code := status.Code(err)
-		if err != nil {
-			span.RecordError(err)
-		}
-		span.SetAttributes(Attribute{Key: "rpc.grpc.status_code", Value: code.String()})
-		m.RecordGRPC(info.FullMethod, "stream", code.String(), time.Since(start))
+		var (
+			err       error
+			completed bool
+		)
+		defer func() {
+			codeStr := codes.Internal.String()
+			if completed {
+				codeStr = status.Code(err).String()
+				if err != nil {
+					span.RecordError(err)
+				}
+			} else {
+				span.RecordError(errors.New("grpc stream handler panicked"))
+			}
+			span.SetAttributes(Attribute{Key: "rpc.grpc.status_code", Value: codeStr})
+			m.RecordGRPC(method, "stream", codeStr, time.Since(start))
+		}()
+
+		err = handler(srv, &wrappedStream{ServerStream: ss, ctx: ctx})
+		completed = true
 		return err
 	}
 }
@@ -262,11 +357,23 @@ func InstrumentKafkaConsume(
 	)
 	defer span.End()
 
-	err := fn(ctx)
-	if err != nil {
-		span.RecordError(err)
-	}
-	m.RecordKafkaConsume(topic, time.Since(start), err)
+	var (
+		err       error
+		completed bool
+	)
+	defer func() {
+		recErr := err
+		if !completed {
+			recErr = errors.New("kafka consume handler panicked")
+		}
+		if recErr != nil {
+			span.RecordError(recErr)
+		}
+		m.RecordKafkaConsume(topic, time.Since(start), recErr)
+	}()
+
+	err = fn(ctx)
+	completed = true
 	return err
 }
 

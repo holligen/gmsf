@@ -25,6 +25,7 @@ import (
 	"github.com/holligen/gmsf/app"
 	"github.com/holligen/gmsf/health"
 	"github.com/holligen/gmsf/logging"
+	"github.com/holligen/gmsf/observability"
 	httptransport "github.com/holligen/gmsf/transport/http"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -681,4 +682,147 @@ func TestServerReconfigureMTLSPathsAndClientCA(t *testing.T) {
 	if !errors.As(err, &rr) || len(rr.RestartRequiredFields()) != 1 || rr.RestartRequiredFields()[0] != "addr" {
 		t.Fatalf("expected RestartRequiredFields=[addr], got err=%v", err)
 	}
+}
+
+func TestGRPCInPlaceClientCADiskReloadObservabilityPanicMetricsUnknownHealthAndRestartGuard(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	caAPEM, caACert, caAKey := generateCA(t)
+	caFile := filepath.Join(dir, "ca.pem")
+	writeFile(t, caFile, caAPEM)
+
+	srvCert, srvKey := generateSignedCert(t, caACert, caAKey, "127.0.0.1", x509.ExtKeyUsageServerAuth)
+	srvCertFile := filepath.Join(dir, "srv.crt")
+	srvKeyFile := filepath.Join(dir, "srv.key")
+	writeFile(t, srvCertFile, srvCert)
+	writeFile(t, srvKeyFile, srvKey)
+
+	caBPEM, caBCert, caBKey := generateCA(t)
+	cliBCert, cliBKey := generateSignedCert(t, caBCert, caBKey, "client-b", x509.ExtKeyUsageClientAuth)
+	cliBPair, err := tls.X509KeyPair(cliBCert, cliBKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	healthReg := health.New()
+	healthReg.SetReady(true)
+	metrics := observability.NewMetrics(observability.WithDisableGoCollector())
+
+	cfg := DefaultConfig()
+	cfg.Addr = "127.0.0.1:0"
+	cfg.TLS = TLSConfig{
+		Enabled:           true,
+		CertFile:          srvCertFile,
+		KeyFile:           srvKeyFile,
+		ClientCAFile:      caFile,
+		RequireClientCert: true,
+	}
+
+	srv, err := New(
+		cfg,
+		WithLogger(discardLogger()),
+		WithHealth(healthReg),
+		WithUnaryInterceptors(observability.GRPCUnaryInterceptor(metrics, nil, nil)),
+		WithStreamInterceptors(observability.GRPCStreamInterceptor(metrics, nil, nil)),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.GRPCServer().RegisterService(&testEchoServiceDesc, &testEchoImpl{})
+
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Update ca.pem IN PLACE on disk (same path!) to trust CA B -> fsnotify must hot-reload ClientCAs.
+	writeFile(t, caFile, caBPEM)
+
+	srvRootPool := x509.NewCertPool()
+	srvRootPool.AppendCertsFromPEM(caAPEM)
+	clientBCreds := credentials.NewTLS(&tls.Config{
+		RootCAs:      srvRootPool,
+		Certificates: []tls.Certificate{cliBPair},
+		ServerName:   "127.0.0.1",
+		MinVersion:   tls.VersionTLS12,
+	})
+
+	var checkOK bool
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, dialErr := grpc.NewClient(srv.Addr(), grpc.WithTransportCredentials(clientBCreds))
+		if dialErr == nil {
+			callCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			resp, callErr := grpc_health_v1.NewHealthClient(conn).Check(callCtx, &grpc_health_v1.HealthCheckRequest{Service: "gmsf.test.Echo"})
+			cancel()
+			_ = conn.Close()
+			if callErr == nil && resp.GetStatus() == grpc_health_v1.HealthCheckResponse_SERVING {
+				checkOK = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !checkOK {
+		_ = srv.Stop(context.Background())
+		t.Fatal("expected in-place disk update of client_ca_file to hot-reload ClientCAs")
+	}
+
+	conn, err := grpc.NewClient(srv.Addr(), grpc.WithTransportCredentials(clientBCreds))
+	if err != nil {
+		_ = srv.Stop(context.Background())
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Unknown service name in grpc.health.v1 must return codes.NotFound.
+	_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{Service: "nonexistent.Service"})
+	if status.Code(err) != codes.NotFound {
+		_ = conn.Close()
+		_ = srv.Stop(context.Background())
+		t.Fatalf("expected codes.NotFound for unknown health service, got %v", err)
+	}
+
+	// Panicking unary and stream RPCs must record code="Internal" in observability metrics
+	// (proving Recovery runs innermost inside custom WithUnaryInterceptors / WithStreamInterceptors).
+	var dummy grpc_health_v1.HealthCheckResponse
+	_ = conn.Invoke(ctx, "/gmsf.test.Echo/PanicUnary", &grpc_health_v1.HealthCheckRequest{}, &dummy)
+	st, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/gmsf.test.Echo/PanicStream")
+	if err == nil {
+		_ = st.RecvMsg(&dummy)
+	}
+	_ = conn.Close()
+
+	mRec := &bytes.Buffer{}
+	rw := &simpleRespRecorder{body: mRec, hdr: make(http.Header)}
+	metrics.Handler().ServeHTTP(rw, mustGetReq("/metrics"))
+	if !strings.Contains(mRec.String(), `gmsf_grpc_requests_total{code="Internal",method="/gmsf.test.Echo/PanicUnary",rpc_type="unary"} 1`) ||
+		!strings.Contains(mRec.String(), `gmsf_grpc_requests_total{code="Internal",method="/gmsf.test.Echo/PanicStream",rpc_type="stream"} 1`) {
+		_ = srv.Stop(context.Background())
+		t.Fatalf("expected Internal panic metrics for unary & stream RPCs, got:\n%s", mRec.String())
+	}
+
+	// Stop server, then verify attempting to Start a stopped Server fails explicitly.
+	if err := srv.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := srv.Start(context.Background()); err == nil {
+		t.Fatal("expected Start after Stop to return an error")
+	}
+}
+
+type simpleRespRecorder struct {
+	hdr    http.Header
+	body   *bytes.Buffer
+	status int
+}
+
+func (r *simpleRespRecorder) Header() http.Header         { return r.hdr }
+func (r *simpleRespRecorder) Write(p []byte) (int, error) { return r.body.Write(p) }
+func (r *simpleRespRecorder) WriteHeader(code int)        { r.status = code }
+
+func mustGetReq(target string) *http.Request {
+	req, _ := http.NewRequest(http.MethodGet, target, nil)
+	return req
 }

@@ -12,6 +12,8 @@ import (
 // ErrRateLimited is returned by helpers when a non-blocking rate limit check fails.
 var ErrRateLimited = errors.New("resilience: rate limit exceeded")
 
+const maxSafeBurst int64 = 1 << 50
+
 // RateLimitConfig configures a token-bucket RateLimiter.
 type RateLimitConfig struct {
 	RPS   float64 `yaml:"rps" json:"rps" env:"RPS"`
@@ -31,8 +33,8 @@ func (c RateLimitConfig) Validate() error {
 	if math.IsNaN(c.RPS) || math.IsInf(c.RPS, 0) || c.RPS <= 0 {
 		return fmt.Errorf("resilience: rps must be a finite number > 0, got %v", c.RPS)
 	}
-	if c.Burst < 1 {
-		return fmt.Errorf("resilience: burst must be >= 1, got %d", c.Burst)
+	if c.Burst < 1 || int64(c.Burst) > maxSafeBurst {
+		return fmt.Errorf("resilience: burst must be in [1, %d], got %d", maxSafeBurst, c.Burst)
 	}
 	return nil
 }
@@ -43,7 +45,7 @@ type RateLimiter struct {
 
 	mu     sync.Mutex
 	rate   float64 // tokens per second
-	burst  float64
+	burst  int
 	tokens float64
 	last   time.Time
 }
@@ -57,7 +59,7 @@ func NewRateLimiter(cfg RateLimitConfig) (*RateLimiter, error) {
 	return &RateLimiter{
 		nowFn:  time.Now,
 		rate:   cfg.RPS,
-		burst:  float64(cfg.Burst),
+		burst:  cfg.Burst,
 		tokens: float64(cfg.Burst),
 		last:   now,
 	}, nil
@@ -75,9 +77,9 @@ func (rl *RateLimiter) Reconfigure(cfg RateLimitConfig) error {
 
 	rl.refillLocked(rl.nowFn())
 	rl.rate = cfg.RPS
-	rl.burst = float64(cfg.Burst)
-	if rl.tokens > rl.burst {
-		rl.tokens = rl.burst
+	rl.burst = cfg.Burst
+	if rl.tokens > float64(rl.burst) {
+		rl.tokens = float64(rl.burst)
 	}
 	return nil
 }
@@ -88,7 +90,7 @@ func (rl *RateLimiter) Config() RateLimitConfig {
 	defer rl.mu.Unlock()
 	return RateLimitConfig{
 		RPS:   rl.rate,
-		Burst: int(rl.burst),
+		Burst: rl.burst,
 	}
 }
 
@@ -114,42 +116,73 @@ func (rl *RateLimiter) AllowN(n int) bool {
 	return false
 }
 
-// Wait blocks until 1 token is available or ctx is cancelled.
+// Wait blocks in FIFO order until 1 token is reserved and available or ctx is cancelled.
 func (rl *RateLimiter) Wait(ctx context.Context) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-		rl.mu.Lock()
-		now := rl.nowFn()
-		rl.refillLocked(now)
-		if rl.tokens >= 1.0 {
-			rl.tokens -= 1.0
-			rl.mu.Unlock()
-			return nil
+	rl.mu.Lock()
+	now := rl.nowFn()
+	rl.refillLocked(now)
+	if rl.tokens >= 1.0 {
+		rl.tokens -= 1.0
+		rl.mu.Unlock()
+		return nil
+	}
+
+	deficit := 1.0 - rl.tokens
+	rate := rl.rate
+	waitNs := (deficit / rate) * float64(time.Second)
+	var waitDur time.Duration
+	const maxDurationFloat = float64(math.MaxInt64)
+	if math.IsNaN(waitNs) || math.IsInf(waitNs, 0) || waitNs >= maxDurationFloat {
+		rl.mu.Unlock()
+		// Wait time exceeds representable time.Duration; block until ctx cancels.
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	waitDur = time.Duration(math.Ceil(waitNs))
+	// Reserve the token now so concurrent Wait/Allow callers queue in FIFO order
+	// without thundering-herd wakeups or starvation.
+	rl.tokens -= 1.0
+	rl.mu.Unlock()
+
+	if waitDur <= 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(waitDur)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
-		deficit := 1.0 - rl.tokens
-		waitNs := (deficit / rl.rate) * float64(time.Second)
-		var waitDur time.Duration
-		const maxDurationFloat = float64(math.MaxInt64)
-		if math.IsNaN(waitNs) || math.IsInf(waitNs, 0) || waitNs >= maxDurationFloat {
-			waitDur = time.Duration(math.MaxInt64)
-		} else {
-			waitDur = time.Duration(waitNs)
-			if waitDur < time.Millisecond {
-				waitDur = time.Millisecond
+		// Refund the unelapsed share of the reserved token on cancellation.
+		rl.mu.Lock()
+		cancelNow := rl.nowFn()
+		rl.refillLocked(cancelNow)
+		elapsed := cancelNow.Sub(now)
+		if elapsed < waitDur {
+			remaining := waitDur - elapsed
+			refund := remaining.Seconds() * rl.rate
+			if refund > 1.0 {
+				refund = 1.0
+			}
+			if refund > 0 {
+				rl.tokens += refund
+				if rl.tokens > float64(rl.burst) {
+					rl.tokens = float64(rl.burst)
+				}
 			}
 		}
 		rl.mu.Unlock()
-
-		timer := time.NewTimer(waitDur)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -157,8 +190,9 @@ func (rl *RateLimiter) refillLocked(now time.Time) {
 	if now.After(rl.last) {
 		elapsed := now.Sub(rl.last).Seconds()
 		rl.tokens += elapsed * rl.rate
-		if rl.tokens > rl.burst {
-			rl.tokens = rl.burst
+		maxTokens := float64(rl.burst)
+		if rl.tokens > maxTokens {
+			rl.tokens = maxTokens
 		}
 		rl.last = now
 	}

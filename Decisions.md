@@ -16,6 +16,7 @@
 | [ADR-0006](#adr-0006-native-cross-platform-os-service-layer--single-binary-cli) | Native Cross-Platform OS-Service Layer & Single-Binary CLI | `ACCEPTED` | OS-Service | 2026-12-21 |
 | [ADR-0007](#adr-0007-custom-yaml-first-config-library-with-hot-reload) | Custom YAML-First Config Library with Hot-Reload | `ACCEPTED` | Config | 2026-12-21 |
 | [ADR-0008](#adr-0008-consumer-defined-reconfigurables-binding--full-subsystem-hot-reload) | Consumer-Defined `Reconfigurable[S]` Binding & Full Subsystem Hot-Reload | `ACCEPTED` | Config / All | 2026-12-23 |
+| [ADR-0009](#adr-0009-hardened-failure-policies-shutdown-step-floors-strict-config--timeout-opt-out) | Hardened Failure Policies, Shutdown Step Floors, Strict Config & Timeout Opt-Out | `ACCEPTED` | All / Hardening | 2026-12-23 |
 
 ---
 
@@ -125,3 +126,18 @@
   - Keep all subsystem `Config` structs pure comparable data (moving behavioral callbacks to functional `Option`s) and implement atomic, last-known-good `Reconfigure(Config) error` across `*logging.Logger` (via a generation-cached `swappableHandler` propagating to existing `Slog()` and `.With(...)` child loggers), `*resilience.RateLimiter`, `*resilience.CircuitBreaker`, `*resilience.Retryer`, `*scheduler.Job`, `*httptransport.Server`, and `*grpctransport.Server`.
 - **Alternatives Considered:** Reflection-based struct-field auto-discovery; coupling foundation packages to `config`; recreating `*slog.Logger` instances on reload.
 - **Consequences:** Zero cross-package import coupling (satisfied via Go structural typing), compile-time type safety, one-line declarative hot-reload wiring per subsystem, and seamless propagation to pre-existing derived child loggers.
+
+---
+
+## ADR-0009: Hardened Failure Policies, Shutdown Step Floors, Strict Config & Timeout Opt-Out
+- **Status:** `ACCEPTED`
+- **Date:** 2026-12-23
+- **Area:** App / Config / Transports / Resilience / OS-Service
+- **Context:** Full-codebase security and reliability audit surfaced 4 API/policy trade-offs: (1) Kafka `CommitAfterHandle` partition recovery after handler failures, (2) opting out of hardened HTTP timeouts for SSE/streaming while keeping pure value `Config` structs, (3) preventing one hung component from starving downstream shutdown flushes, and (4) catching misspelled YAML/JSON keys without breaking flexible configs.
+- **Decision:**
+  - **Kafka `FailurePolicy`:** Add configurable `FailurePolicy` on `ConsumerConfig` defaulting to `FailureRetryPartition` (pause partition, skip remaining buffered records on that partition, rewind via `SetOffsets`, and resume after `RetryBackoff`), alongside `FailureStopConsumer` and `FailureSkipAndCommit`, plus serialized monotonic offset commits and rebalance revocation hooks.
+  - **HTTP `DisableTimeout`:** Keep `http.Config` timeout fields as comparable `time.Duration` values where `0` inherits hardened defaults and any negative value (`httptransport.DisableTimeout = -1` or `"-1s"` in YAML) explicitly disables that timeout (`0` on `net/http.Server`).
+  - **Shutdown Step & Per-Component Floors:** Keep `ShutdownTimeout` (default `15s`) as the shared graceful shutdown budget, add a configurable default per-step floor (`WithShutdownStepTimeout`, default `min(2s, ShutdownTimeout)`, `0` for strict cap), and allow per-component overrides via `StopTimeoutProvider` or `WithComponentStopTimeout(comp, d)`.
+  - **Config Strictness & Snapshot Isolation:** Keep permissive decoding by default with opt-in `config.WithStrictDecoding()` (`KnownFields` / `DisallowUnknownFields` + trailing-content rejection) and `WithMaxFileBytes` (default 16 MiB), and deep-clone reference-bearing `T` values in `Manager.Get()`.
+- **Alternatives Considered:** Pointer `*time.Duration` fields on `http.Config` (hurts pure-value ergonomics and `ADR-0008` comparability); strict hard shutdown cutoff with zero grace floor for finalizers; default-on unknown-field rejection.
+- **Consequences:** Preserves backward-compatible pure-value `Config` structs while eliminating partition commit stalls, shutdown starvation, snapshot mutation leaks, and streaming timeout traps.

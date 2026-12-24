@@ -8,12 +8,14 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/holligen/gmsf/logging"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const maxRequestIDLen = 128
+const defaultRetryBackoff = 500 * time.Millisecond
 
 // CommitPolicy controls when consumer offsets are committed.
 type CommitPolicy int
@@ -29,26 +31,78 @@ const (
 	CommitManual
 )
 
+// UnmarshalText parses a CommitPolicy from YAML/JSON/env text ("after_handle", "auto", "manual").
+func (p *CommitPolicy) UnmarshalText(text []byte) error {
+	switch strings.ToLower(strings.TrimSpace(string(text))) {
+	case "", "after_handle", "after-handle", "0":
+		*p = CommitAfterHandle
+	case "auto", "1":
+		*p = CommitAuto
+	case "manual", "2":
+		*p = CommitManual
+	default:
+		return fmt.Errorf("transport/kafka: invalid commit_policy %q (expected after_handle, auto, or manual)", string(text))
+	}
+	return nil
+}
+
+// FailurePolicy controls how Consumer handles a HandlerFunc error or panic
+// when CommitPolicy is CommitAfterHandle.
+type FailurePolicy int
+
+const (
+	// FailureRetryPartition pauses the failed partition, skips remaining undispatched
+	// buffered records on that partition, rewinds the fetch cursor back to the failed
+	// offset once in-flight workers on that partition drain, and resumes fetching
+	// after RetryBackoff (default 500ms). This is the default policy.
+	FailureRetryPartition FailurePolicy = iota
+	// FailureStopConsumer emits a fatal runtime error on Err() to initiate
+	// coordinated graceful shutdown of the service without committing the failed offset.
+	FailureStopConsumer
+	// FailureSkipAndCommit logs the error, invokes WithConsumerOnError (e.g., for
+	// DLQ forwarding), and marks the offset handled so contiguous commits advance.
+	FailureSkipAndCommit
+)
+
+// UnmarshalText parses a FailurePolicy from YAML/JSON/env text ("retry", "stop", "skip").
+func (p *FailurePolicy) UnmarshalText(text []byte) error {
+	switch strings.ToLower(strings.TrimSpace(string(text))) {
+	case "", "retry", "retry_partition", "retry-partition", "0":
+		*p = FailureRetryPartition
+	case "stop", "stop_consumer", "stop-consumer", "1":
+		*p = FailureStopConsumer
+	case "skip", "skip_and_commit", "skip-and-commit", "2":
+		*p = FailureSkipAndCommit
+	default:
+		return fmt.Errorf("transport/kafka: invalid failure_policy %q (expected retry, stop, or skip)", string(text))
+	}
+	return nil
+}
+
 // HandlerFunc processes a single consumed Kafka Message.
 type HandlerFunc func(ctx context.Context, msg Message) error
 
 // ConsumerConfig configures a Kafka consumer group component.
 type ConsumerConfig struct {
-	Brokers      []string     `yaml:"brokers" json:"brokers" env:"BROKERS"`
-	GroupID      string       `yaml:"group_id" json:"group_id" env:"GROUP_ID"`
-	Topics       []string     `yaml:"topics" json:"topics" env:"TOPICS"`
-	ClientID     string       `yaml:"client_id" json:"client_id" env:"CLIENT_ID"`
-	Concurrency  int          `yaml:"concurrency" json:"concurrency" env:"CONCURRENCY"`
-	CommitPolicy CommitPolicy `yaml:"commit_policy" json:"commit_policy" env:"COMMIT_POLICY"`
-	TLS          TLSConfig    `yaml:"tls" json:"tls" env:"TLS"`
-	SASL         SASLConfig   `yaml:"sasl" json:"sasl" env:"SASL"`
+	Brokers       []string      `yaml:"brokers" json:"brokers" env:"BROKERS"`
+	GroupID       string        `yaml:"group_id" json:"group_id" env:"GROUP_ID"`
+	Topics        []string      `yaml:"topics" json:"topics" env:"TOPICS"`
+	ClientID      string        `yaml:"client_id" json:"client_id" env:"CLIENT_ID"`
+	Concurrency   int           `yaml:"concurrency" json:"concurrency" env:"CONCURRENCY"`
+	CommitPolicy  CommitPolicy  `yaml:"commit_policy" json:"commit_policy" env:"COMMIT_POLICY"`
+	FailurePolicy FailurePolicy `yaml:"failure_policy" json:"failure_policy" env:"FAILURE_POLICY"`
+	RetryBackoff  time.Duration `yaml:"retry_backoff" json:"retry_backoff" env:"RETRY_BACKOFF"`
+	TLS           TLSConfig     `yaml:"tls" json:"tls" env:"TLS"`
+	SASL          SASLConfig    `yaml:"sasl" json:"sasl" env:"SASL"`
 }
 
 // DefaultConsumerConfig returns sensible defaults for a Kafka group consumer.
 func DefaultConsumerConfig() ConsumerConfig {
 	return ConsumerConfig{
-		Concurrency:  1,
-		CommitPolicy: CommitAfterHandle,
+		Concurrency:   1,
+		CommitPolicy:  CommitAfterHandle,
+		FailurePolicy: FailureRetryPartition,
+		RetryBackoff:  defaultRetryBackoff,
 	}
 }
 
@@ -91,6 +145,9 @@ type consumerClient interface {
 	PollFetches(ctx context.Context) kgo.Fetches
 	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
 	CommitUncommittedOffsets(ctx context.Context) error
+	PauseFetchPartitions(topicPartitions map[string][]int32) map[string][]int32
+	ResumeFetchPartitions(topicPartitions map[string][]int32)
+	SetOffsets(setOffsets map[string]map[int32]kgo.EpochOffset)
 	Close()
 }
 
@@ -104,14 +161,36 @@ type trackedRecord struct {
 	succeeded bool
 }
 
+type retryRequest struct {
+	shouldSchedule bool
+	offset         int64
+	epoch          int32
+}
+
 type partitionCommitState struct {
-	pending    []trackedRecord
-	hasFailure bool
-	failedAt   int64
+	commitMu       sync.Mutex
+	lastCommitted  int64
+	pending        []trackedRecord
+	inFlight       int
+	inFlightZeroCh chan struct{}
+	hasFailure     bool
+	failedAt       int64
+	failedEpoch    int32
+	retryScheduled bool
+	retryTimer     *time.Timer
+	revoked        bool
+}
+
+func newPartitionCommitState() *partitionCommitState {
+	return &partitionCommitState{
+		lastCommitted: -1,
+	}
 }
 
 // offsetCommitTracker ensures CommitAfterHandle never commits offset N+1 while
-// an earlier offset <= N on the same (topic, partition) is still in-flight or failed.
+// an earlier offset <= N on the same (topic, partition) is still in-flight or failed,
+// serializes broker offset commits so concurrent workers cannot regress committed
+// offsets out of order, and cleans up partition state across group rebalances.
 type offsetCommitTracker struct {
 	mu         sync.Mutex
 	partitions map[topicPartition]*partitionCommitState
@@ -123,45 +202,87 @@ func newOffsetCommitTracker() *offsetCommitTracker {
 	}
 }
 
-func (t *offsetCommitTracker) track(rec *kgo.Record) {
+func (t *offsetCommitTracker) getOrCreateLocked(tp topicPartition) *partitionCommitState {
+	st, ok := t.partitions[tp]
+	if !ok {
+		st = newPartitionCommitState()
+		t.partitions[tp] = st
+	}
+	return st
+}
+
+// tryTrackForDispatch records rec as in-flight for CommitAfterHandle tracking.
+// Returns false if the partition currently has an unresolved failure at an earlier
+// offset so undispatched records > failedAt are not executed out of order before rewind.
+func (t *offsetCommitTracker) tryTrackForDispatch(rec *kgo.Record) (*partitionCommitState, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	tp := topicPartition{topic: rec.Topic, partition: rec.Partition}
-	st, ok := t.partitions[tp]
-	if !ok {
-		st = &partitionCommitState{}
-		t.partitions[tp] = st
-	}
+	st := t.getOrCreateLocked(tp)
+	st.revoked = false
 
-	// If a group rebalance or seek rewound consumption to/before a previously
-	// failed or pending offset, reset state from rec.Offset onward.
+	// If a seek or rebalance rewound consumption to/before a previously failed
+	// or pending offset, reset state from rec.Offset onward.
 	if st.hasFailure {
 		if rec.Offset <= st.failedAt {
 			st.hasFailure = false
 			st.failedAt = 0
+			st.failedEpoch = 0
+			st.stopRetryTimerLocked()
 			st.pruneFrom(rec.Offset)
+			if rec.Offset <= st.lastCommitted {
+				st.lastCommitted = rec.Offset - 1
+			}
 		} else {
-			return
+			return nil, false
 		}
 	} else if n := len(st.pending); n > 0 && rec.Offset <= st.pending[n-1].rec.Offset {
 		st.pruneFrom(rec.Offset)
+		if rec.Offset <= st.lastCommitted {
+			st.lastCommitted = rec.Offset - 1
+		}
 	}
 
+	st.inFlight++
+	if st.inFlight == 1 {
+		st.inFlightZeroCh = make(chan struct{})
+	}
 	st.pending = append(st.pending, trackedRecord{rec: rec})
+	return st, true
 }
 
-func (t *offsetCommitTracker) markSucceeded(rec *kgo.Record) *kgo.Record {
+func (t *offsetCommitTracker) finishInFlightLocked(st *partitionCommitState) retryRequest {
+	if st.inFlight > 0 {
+		st.inFlight--
+		if st.inFlight == 0 && st.inFlightZeroCh != nil {
+			close(st.inFlightZeroCh)
+			st.inFlightZeroCh = nil
+		}
+	}
+	if st.hasFailure && !st.retryScheduled && st.inFlight == 0 && !st.revoked {
+		st.retryScheduled = true
+		return retryRequest{
+			shouldSchedule: true,
+			offset:         st.failedAt,
+			epoch:          st.failedEpoch,
+		}
+	}
+	return retryRequest{}
+}
+
+func (t *offsetCommitTracker) markSucceeded(rec *kgo.Record) (*partitionCommitState, *kgo.Record, retryRequest) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	tp := topicPartition{topic: rec.Topic, partition: rec.Partition}
 	st, ok := t.partitions[tp]
 	if !ok {
-		return nil
+		return nil, nil, retryRequest{}
 	}
-	if st.hasFailure && rec.Offset >= st.failedAt {
-		return nil
+	retryReq := t.finishInFlightLocked(st)
+	if st.revoked || (st.hasFailure && rec.Offset >= st.failedAt) {
+		return st, nil, retryReq
 	}
 
 	for i := range st.pending {
@@ -170,24 +291,131 @@ func (t *offsetCommitTracker) markSucceeded(rec *kgo.Record) *kgo.Record {
 			break
 		}
 	}
-	return st.popContiguousSucceeded()
+	return st, st.popContiguousSucceeded(), retryReq
 }
 
-func (t *offsetCommitTracker) markFailed(rec *kgo.Record) *kgo.Record {
+func (t *offsetCommitTracker) markFailed(rec *kgo.Record, scheduleRetry bool) (*partitionCommitState, *kgo.Record, retryRequest) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	tp := topicPartition{topic: rec.Topic, partition: rec.Partition}
 	st, ok := t.partitions[tp]
 	if !ok {
-		return nil
+		return nil, nil, retryRequest{}
 	}
+
 	if !st.hasFailure || rec.Offset < st.failedAt {
 		st.hasFailure = true
 		st.failedAt = rec.Offset
+		st.failedEpoch = rec.LeaderEpoch
+		// If an earlier offset failed after a higher offset had already scheduled a retry,
+		// cancel the higher retry so we rewind to the earliest failed offset.
+		st.stopRetryTimerLocked()
 	}
 	st.pruneFrom(st.failedAt)
-	return st.popContiguousSucceeded()
+
+	var retryReq retryRequest
+	if scheduleRetry {
+		retryReq = t.finishInFlightLocked(st)
+	} else {
+		_ = t.finishInFlightLocked(st)
+	}
+	if st.revoked {
+		return st, nil, retryRequest{}
+	}
+	return st, st.popContiguousSucceeded(), retryReq
+}
+
+func (t *offsetCommitTracker) setRetryTimer(tp topicPartition, st *partitionCommitState, timer *time.Timer) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur, ok := t.partitions[tp]
+	if !ok || cur != st || st.revoked || !st.retryScheduled {
+		return false
+	}
+	st.retryTimer = timer
+	return true
+}
+
+func (t *offsetCommitTracker) completeRetryWait(tp topicPartition, st *partitionCommitState, offset int64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur, ok := t.partitions[tp]
+	if !ok || cur != st || st.revoked || !st.hasFailure || st.failedAt != offset {
+		return false
+	}
+	st.hasFailure = false
+	st.failedAt = 0
+	st.failedEpoch = 0
+	st.retryScheduled = false
+	st.retryTimer = nil
+	st.pruneFrom(offset)
+	return true
+}
+
+func (t *offsetCommitTracker) shouldCommit(st *partitionCommitState, offset int64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !st.revoked && offset > st.lastCommitted
+}
+
+func (t *offsetCommitTracker) recordCommitted(st *partitionCommitState, offset int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !st.revoked && offset > st.lastCommitted {
+		st.lastCommitted = offset
+	}
+}
+
+func (t *offsetCommitTracker) waitInFlightAndRevoke(ctx context.Context, topicPartitions map[string][]int32, waitForWorkers bool) {
+	if waitForWorkers {
+		var waitChs []chan struct{}
+		t.mu.Lock()
+		for topic, parts := range topicPartitions {
+			for _, part := range parts {
+				if st, ok := t.partitions[topicPartition{topic: topic, partition: part}]; ok && st.inFlight > 0 && st.inFlightZeroCh != nil {
+					waitChs = append(waitChs, st.inFlightZeroCh)
+				}
+			}
+		}
+		t.mu.Unlock()
+
+		for _, ch := range waitChs {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+			}
+		}
+	}
+
+	t.mu.Lock()
+	for topic, parts := range topicPartitions {
+		for _, part := range parts {
+			tp := topicPartition{topic: topic, partition: part}
+			if st, ok := t.partitions[tp]; ok {
+				st.revoked = true
+				st.stopRetryTimerLocked()
+				delete(t.partitions, tp)
+			}
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *offsetCommitTracker) stopAllTimers() {
+	t.mu.Lock()
+	for _, st := range t.partitions {
+		st.stopRetryTimerLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (s *partitionCommitState) stopRetryTimerLocked() {
+	if s.retryTimer != nil {
+		s.retryTimer.Stop()
+		s.retryTimer = nil
+	}
+	s.retryScheduled = false
 }
 
 func (s *partitionCommitState) pruneFrom(offset int64) {
@@ -196,6 +424,9 @@ func (s *partitionCommitState) pruneFrom(offset int64) {
 		if entry.rec.Offset < offset {
 			kept = append(kept, entry)
 		}
+	}
+	for i := len(kept); i < len(s.pending); i++ {
+		s.pending[i] = trackedRecord{}
 	}
 	s.pending = kept
 }
@@ -209,6 +440,9 @@ func (s *partitionCommitState) popContiguousSucceeded() *kgo.Record {
 	}
 	if cut > 0 {
 		remaining := copy(s.pending, s.pending[cut:])
+		for i := remaining; i < len(s.pending); i++ {
+			s.pending[i] = trackedRecord{}
+		}
 		s.pending = s.pending[:remaining]
 	}
 	return highest
@@ -230,6 +464,7 @@ type Consumer struct {
 	mu            sync.Mutex
 	started       bool
 	client        consumerClient
+	tracker       *offsetCommitTracker
 	pollCancel    context.CancelFunc
 	handlerCtx    context.Context
 	handlerCancel context.CancelFunc
@@ -261,6 +496,15 @@ func NewConsumer(cfg ConsumerConfig, handler HandlerFunc, opts ...ConsumerOption
 	}
 	if cfg.CommitPolicy != CommitAfterHandle && cfg.CommitPolicy != CommitAuto && cfg.CommitPolicy != CommitManual {
 		return nil, fmt.Errorf("transport/kafka: invalid commit policy %d", cfg.CommitPolicy)
+	}
+	if cfg.FailurePolicy != FailureRetryPartition && cfg.FailurePolicy != FailureStopConsumer && cfg.FailurePolicy != FailureSkipAndCommit {
+		return nil, fmt.Errorf("transport/kafka: invalid failure policy %d", cfg.FailurePolicy)
+	}
+	if cfg.RetryBackoff < 0 {
+		return nil, fmt.Errorf("transport/kafka: retry_backoff must be >= 0, got %v", cfg.RetryBackoff)
+	}
+	if cfg.RetryBackoff == 0 {
+		cfg.RetryBackoff = defaultRetryBackoff
 	}
 
 	// Validate broker/TLS/SASL options eagerly.
@@ -309,6 +553,11 @@ func (c *Consumer) Start(_ context.Context) error {
 		return nil
 	}
 
+	var tracker *offsetCommitTracker
+	if c.cfg.CommitPolicy == CommitAfterHandle {
+		tracker = newOffsetCommitTracker()
+	}
+
 	kgoOpts, err := buildCommonKgoOpts(c.cfg.Brokers, c.cfg.ClientID, c.cfg.TLS, c.cfg.SASL)
 	if err != nil {
 		return err
@@ -319,6 +568,16 @@ func (c *Consumer) Start(_ context.Context) error {
 	)
 	if c.cfg.CommitPolicy != CommitAuto {
 		kgoOpts = append(kgoOpts, kgo.DisableAutoCommit())
+	}
+	if tracker != nil {
+		kgoOpts = append(kgoOpts,
+			kgo.OnPartitionsRevoked(func(revCtx context.Context, cl *kgo.Client, revoked map[string][]int32) {
+				c.handlePartitionsReleased(revCtx, cl, tracker, revoked, true)
+			}),
+			kgo.OnPartitionsLost(func(lostCtx context.Context, cl *kgo.Client, lost map[string][]int32) {
+				c.handlePartitionsReleased(lostCtx, cl, tracker, lost, false)
+			}),
+		)
 	}
 	kgoOpts = append(kgoOpts, c.extraKgoOpts...)
 
@@ -333,6 +592,7 @@ func (c *Consumer) Start(_ context.Context) error {
 
 	c.started = true
 	c.client = client
+	c.tracker = tracker
 	c.pollCancel = pollCancel
 	c.handlerCtx = handlerCtx
 	c.handlerCancel = handlerCancel
@@ -345,8 +605,18 @@ func (c *Consumer) Start(_ context.Context) error {
 		"concurrency", c.cfg.Concurrency,
 	)
 
-	go c.pollLoop(pollCtx, client, pollDone)
+	go c.pollLoop(pollCtx, client, tracker, pollDone)
 	return nil
+}
+
+func (c *Consumer) handlePartitionsReleased(ctx context.Context, client consumerClient, tracker *offsetCommitTracker, released map[string][]int32, waitForWorkers bool) {
+	if tracker == nil || len(released) == 0 {
+		return
+	}
+	tracker.waitInFlightAndRevoke(ctx, released, waitForWorkers)
+	if client != nil {
+		client.ResumeFetchPartitions(released)
+	}
 }
 
 // Stop implements app.Component. It stops polling immediately, drains in-flight
@@ -362,11 +632,16 @@ func (c *Consumer) Stop(ctx context.Context) error {
 	handlerCancel := c.handlerCancel
 	pollDone := c.pollDone
 	client := c.client
+	tracker := c.tracker
 	c.client = nil
+	c.tracker = nil
 	c.mu.Unlock()
 
-	// Stop fetching new records immediately.
+	// Stop fetching new records and cancel any pending partition retry timers immediately.
 	pollCancel()
+	if tracker != nil {
+		tracker.stopAllTimers()
+	}
 
 	// Wait for poll loop to finish dispatching.
 	var errs []error
@@ -426,14 +701,10 @@ func isRecoverableFetchError(err error) bool {
 	return false
 }
 
-func (c *Consumer) pollLoop(pollCtx context.Context, client consumerClient, pollDone chan struct{}) {
+func (c *Consumer) pollLoop(pollCtx context.Context, client consumerClient, tracker *offsetCommitTracker, pollDone chan struct{}) {
 	defer close(pollDone)
 
 	sem := make(chan struct{}, c.cfg.Concurrency)
-	var tracker *offsetCommitTracker
-	if c.cfg.CommitPolicy == CommitAfterHandle {
-		tracker = newOffsetCommitTracker()
-	}
 
 	for {
 		fetches := client.PollFetches(pollCtx)
@@ -479,16 +750,22 @@ func (c *Consumer) pollLoop(pollCtx context.Context, client consumerClient, poll
 				return
 			}
 
+			var partState *partitionCommitState
 			if tracker != nil {
-				tracker.track(rec)
+				var ok bool
+				partState, ok = tracker.tryTrackForDispatch(rec)
+				if !ok {
+					<-sem
+					continue
+				}
 			}
 
 			c.workerWG.Add(1)
-			go func(r *kgo.Record) {
+			go func(r *kgo.Record, st *partitionCommitState) {
 				defer c.workerWG.Done()
 				defer func() { <-sem }()
-				c.processRecord(client, tracker, r)
-			}(rec)
+				c.processRecord(pollCtx, client, tracker, st, r)
+			}(rec, partState)
 		}
 
 		if fatalErr != nil {
@@ -501,26 +778,20 @@ func (c *Consumer) pollLoop(pollCtx context.Context, client consumerClient, poll
 	}
 }
 
-func isValidRequestID(id string) bool {
-	if len(id) == 0 || len(id) > maxRequestIDLen {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if id[i] < 0x21 || id[i] > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
-func (c *Consumer) processRecord(client consumerClient, tracker *offsetCommitTracker, rec *kgo.Record) {
+func (c *Consumer) processRecord(
+	pollCtx context.Context,
+	client consumerClient,
+	tracker *offsetCommitTracker,
+	partState *partitionCommitState,
+	rec *kgo.Record,
+) {
 	msg := recordToMessage(rec)
 	ctx := c.handlerCtx
 	if len(msg.Headers) > 0 {
 		ctx = WithHeaders(ctx, msg.Headers...)
 		for _, h := range msg.Headers {
 			if strings.EqualFold(h.Key, DefaultRequestIDHeader) && len(h.Value) > 0 {
-				if id := string(h.Value); isValidRequestID(id) {
+				if id := string(h.Value); logging.IsValidRequestID(id) {
 					ctx = WithRequestID(ctx, id)
 				}
 				break
@@ -546,6 +817,8 @@ func (c *Consumer) processRecord(client consumerClient, tracker *offsetCommitTra
 		err = c.handler(ctx, msg)
 	}()
 
+	tp := topicPartition{topic: rec.Topic, partition: rec.Partition}
+
 	if err != nil {
 		c.logger.ErrorContext(ctx, "kafka message handler failed",
 			"component", c.name,
@@ -557,22 +830,121 @@ func (c *Consumer) processRecord(client consumerClient, tracker *offsetCommitTra
 		if c.onError != nil {
 			c.onError(msg, err)
 		}
-		if tracker != nil {
-			if toCommit := tracker.markFailed(rec); toCommit != nil {
-				c.commitRecord(ctx, client, toCommit)
+
+		if tracker == nil {
+			if c.cfg.FailurePolicy == FailureStopConsumer {
+				c.emitFatalHandlerError(msg, err)
+			}
+			return
+		}
+
+		switch c.cfg.FailurePolicy {
+		case FailureSkipAndCommit:
+			st, toCommit, retryReq := tracker.markSucceeded(rec)
+			if toCommit != nil {
+				c.commitPartitionRecord(ctx, client, tracker, st, toCommit)
+			}
+			if retryReq.shouldSchedule {
+				c.schedulePartitionRetry(pollCtx, client, tracker, tp, st, retryReq)
+			}
+
+		case FailureStopConsumer:
+			st, toCommit, _ := tracker.markFailed(rec, false)
+			if toCommit != nil {
+				c.commitPartitionRecord(ctx, client, tracker, st, toCommit)
+			}
+			c.emitFatalHandlerError(msg, err)
+
+		default: // FailureRetryPartition
+			client.PauseFetchPartitions(map[string][]int32{rec.Topic: {rec.Partition}})
+			st, toCommit, retryReq := tracker.markFailed(rec, true)
+			if toCommit != nil {
+				c.commitPartitionRecord(ctx, client, tracker, st, toCommit)
+			}
+			if retryReq.shouldSchedule {
+				c.schedulePartitionRetry(pollCtx, client, tracker, tp, st, retryReq)
 			}
 		}
 		return
 	}
 
 	if tracker != nil {
-		if toCommit := tracker.markSucceeded(rec); toCommit != nil {
-			c.commitRecord(ctx, client, toCommit)
+		st, toCommit, retryReq := tracker.markSucceeded(rec)
+		if toCommit != nil {
+			c.commitPartitionRecord(ctx, client, tracker, st, toCommit)
+		}
+		if retryReq.shouldSchedule {
+			c.schedulePartitionRetry(pollCtx, client, tracker, tp, st, retryReq)
 		}
 	}
 }
 
-func (c *Consumer) commitRecord(ctx context.Context, client consumerClient, rec *kgo.Record) {
+func (c *Consumer) emitFatalHandlerError(msg Message, err error) {
+	fatalErr := fmt.Errorf("transport/kafka: handler failed on %s[%d]@%d: %w", msg.Topic, msg.Partition, msg.Offset, err)
+	select {
+	case c.errCh <- fatalErr:
+	default:
+	}
+	c.mu.Lock()
+	cancel := c.pollCancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *Consumer) schedulePartitionRetry(
+	pollCtx context.Context,
+	client consumerClient,
+	tracker *offsetCommitTracker,
+	tp topicPartition,
+	st *partitionCommitState,
+	req retryRequest,
+) {
+	if pollCtx.Err() != nil || st == nil {
+		return
+	}
+	client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+		tp.topic: {
+			tp.partition: {
+				Epoch:  req.epoch,
+				Offset: req.offset,
+			},
+		},
+	})
+
+	var timer *time.Timer
+	timer = time.AfterFunc(c.cfg.RetryBackoff, func() {
+		if pollCtx.Err() != nil {
+			return
+		}
+		if tracker.completeRetryWait(tp, st, req.offset) {
+			client.ResumeFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
+		}
+	})
+	if !tracker.setRetryTimer(tp, st, timer) {
+		timer.Stop()
+	}
+}
+
+func (c *Consumer) commitPartitionRecord(
+	ctx context.Context,
+	client consumerClient,
+	tracker *offsetCommitTracker,
+	st *partitionCommitState,
+	rec *kgo.Record,
+) {
+	if st == nil || rec == nil {
+		return
+	}
+
+	st.commitMu.Lock()
+	defer st.commitMu.Unlock()
+
+	if !tracker.shouldCommit(st, rec.Offset) {
+		return
+	}
+
 	if commitErr := client.CommitRecords(c.handlerCtx, rec); commitErr != nil {
 		msg := recordToMessage(rec)
 		c.logger.ErrorContext(ctx, "kafka offset commit failed",
@@ -585,5 +957,7 @@ func (c *Consumer) commitRecord(ctx context.Context, client consumerClient, rec 
 		if c.onError != nil {
 			c.onError(msg, commitErr)
 		}
+		return
 	}
+	tracker.recordCommitted(st, rec.Offset)
 }

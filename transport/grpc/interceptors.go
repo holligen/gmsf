@@ -20,17 +20,10 @@ import (
 // DefaultRequestIDMetadataKey is the default gRPC metadata key inspected and set for request IDs.
 const DefaultRequestIDMetadataKey = "x-request-id"
 
-const maxRequestIDLen = 128
-
-type requestIDCtxKey struct{}
-
-// RequestIDFromContext returns the gRPC request ID stored in ctx, or "" if absent.
+// RequestIDFromContext returns the correlation ID stored in ctx (across HTTP,
+// gRPC, or Kafka), or "" if absent.
 func RequestIDFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	id, _ := ctx.Value(requestIDCtxKey{}).(string)
-	return id
+	return logging.RequestIDFromContext(ctx)
 }
 
 type wrappedServerStream struct {
@@ -74,7 +67,7 @@ func normalizeMDKey(key string) string {
 func attachRequestID(ctx context.Context, mdKey string) context.Context {
 	var id string
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
-		if vals := md.Get(mdKey); len(vals) > 0 && isValidRequestID(vals[0]) {
+		if vals := md.Get(mdKey); len(vals) > 0 && logging.IsValidRequestID(vals[0]) {
 			id = vals[0]
 		}
 	}
@@ -82,21 +75,7 @@ func attachRequestID(ctx context.Context, mdKey string) context.Context {
 		id = generateRequestID()
 	}
 	_ = grpc.SetHeader(ctx, metadata.Pairs(mdKey, id))
-	ctx = context.WithValue(ctx, requestIDCtxKey{}, id)
-	ctx = logging.WithAttrs(ctx, slog.String("request_id", id))
-	return ctx
-}
-
-func isValidRequestID(id string) bool {
-	if len(id) == 0 || len(id) > maxRequestIDLen {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if id[i] < 0x21 || id[i] > 0x7e {
-			return false
-		}
-	}
-	return true
+	return logging.WithRequestID(ctx, id)
 }
 
 func generateRequestID() string {

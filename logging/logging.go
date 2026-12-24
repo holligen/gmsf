@@ -293,6 +293,10 @@ func (l *Logger) SetLevel(level string) error {
 	l.reconfigMu.Lock()
 	defer l.reconfigMu.Unlock()
 
+	if l.closed {
+		return errors.New("logging: logger is closed")
+	}
+
 	l.levelVar.Set(lvl)
 	if prev := l.state.Load(); prev != nil {
 		next := *prev
@@ -306,6 +310,10 @@ func (l *Logger) SetLevel(level string) error {
 func (l *Logger) SetSlogLevel(level slog.Level) {
 	l.reconfigMu.Lock()
 	defer l.reconfigMu.Unlock()
+
+	if l.closed {
+		return
+	}
 
 	l.levelVar.Set(level)
 	if prev := l.state.Load(); prev != nil {
@@ -360,7 +368,7 @@ func (l *Logger) Reconfigure(cfg Config) error {
 
 	if cfg.File.Enabled {
 		nextFilePath = filepath.Clean(cfg.File.Path)
-		if prev != nil && prev.fileWriter != nil && prev.filePath == nextFilePath {
+		if prev != nil && prev.fileWriter != nil && (prev.filePath == nextFilePath || sameExistingFile(prev.filePath, nextFilePath)) {
 			nextFW = prev.fileWriter
 			nextFW.UpdateConfig(cfg.File.Rotation)
 		} else {
@@ -431,4 +439,19 @@ func (l *Logger) Close() error {
 		return retireFW.Close()
 	}
 	return nil
+}
+
+func sameExistingFile(pathA, pathB string) bool {
+	if pathA == "" || pathB == "" {
+		return false
+	}
+	fiA, errA := os.Stat(pathA)
+	if errA != nil {
+		return false
+	}
+	fiB, errB := os.Stat(pathB)
+	if errB != nil {
+		return false
+	}
+	return os.SameFile(fiA, fiB)
 }

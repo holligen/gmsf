@@ -140,6 +140,11 @@ func (m *Manager[T]) watchLoop(ctx context.Context, watcher *fsnotify.Watcher, a
 	}
 
 	triggerReload := func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				m.logError("config OnChange callback panicked during hot-reload", fmt.Errorf("panic: %v", rec))
+			}
+		}()
 		changed, err := m.reload(true)
 		if err != nil {
 			m.logError("config reload failed; keeping last-known-good configuration", err)

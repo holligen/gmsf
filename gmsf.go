@@ -10,16 +10,17 @@ import (
 
 // Thin top-level re-exports of the core app kernel types and options.
 type (
-	App            = app.App
-	Builder        = app.Builder
-	Component      = app.Component
-	RuntimeErrorer = app.RuntimeErrorer
-	HealthChecker  = app.HealthChecker
-	Host           = app.Host
-	HostNotifier   = app.HostNotifier
-	Option         = app.Option
-	StartupFunc    = app.StartupFunc
-	ShutdownFunc   = app.ShutdownFunc
+	App                 = app.App
+	Builder             = app.Builder
+	Component           = app.Component
+	RuntimeErrorer      = app.RuntimeErrorer
+	HealthChecker       = app.HealthChecker
+	StopTimeoutProvider = app.StopTimeoutProvider
+	Host                = app.Host
+	HostNotifier        = app.HostNotifier
+	Option              = app.Option
+	StartupFunc         = app.StartupFunc
+	ShutdownFunc        = app.ShutdownFunc
 )
 
 // New constructs a new gmsf microservice App.
@@ -47,6 +48,16 @@ func WithServiceUser(user string) Option {
 	return app.WithServiceUser(user)
 }
 
+// WithWorkingDirectory sets the daemon working directory for OS-service installation and execution.
+func WithWorkingDirectory(dir string) Option {
+	return app.WithWorkingDirectory(dir)
+}
+
+// WithWatchdogInterval overrides the systemd watchdog ping interval on Linux.
+func WithWatchdogInterval(d time.Duration) Option {
+	return app.WithWatchdogInterval(d)
+}
+
 // WithLogger sets the structured logger used by the App kernel.
 func WithLogger(l *slog.Logger) Option {
 	return app.WithLogger(l)
@@ -55,6 +66,12 @@ func WithLogger(l *slog.Logger) Option {
 // WithComponents appends components to the App lifecycle in registration order.
 func WithComponents(components ...Component) Option {
 	return app.WithComponents(components...)
+}
+
+// WithComponentStopTimeout wraps c so its Stop(ctx) call overrides the App's
+// default per-step shutdown timeout floor with d.
+func WithComponentStopTimeout(c Component, d time.Duration) Component {
+	return app.WithComponentStopTimeout(c, d)
 }
 
 // WithStartup registers a deferred setup callback invoked inside App.Run only when
@@ -77,6 +94,13 @@ func WithStartupTimeout(d time.Duration) Option {
 // WithShutdownTimeout bounds reverse-order graceful shutdown (default 15s).
 func WithShutdownTimeout(d time.Duration) Option {
 	return app.WithShutdownTimeout(d)
+}
+
+// WithShutdownStepTimeout sets the minimum per-step timeout floor guaranteed to
+// each component Stop and OnShutdown hook when earlier steps exhaust the shared
+// ShutdownTimeout budget (default 2s; 0 disables the floor).
+func WithShutdownStepTimeout(d time.Duration) Option {
+	return app.WithShutdownStepTimeout(d)
 }
 
 // WithDrainDelay sets an optional pause after marking stopping before component stops.

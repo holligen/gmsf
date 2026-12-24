@@ -35,8 +35,8 @@ func main() {
 		},
 		func(ctx context.Context) error {
 			n := tickCount.Add(1)
-			time.Sleep(3 * time.Second)
-			log.Slog().Info("heartbeat tick", "count", n)
+
+			log.Slog().InfoContext(ctx, "heartbeat tick", "count", n)
 			return nil
 		},
 		scheduler.WithRunImmediately(),

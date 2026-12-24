@@ -185,23 +185,23 @@ func (p *Producer) Publish(ctx context.Context, msg Message) error {
 
 // PublishAsync enqueues msg for asynchronous delivery and invokes onComplete (if non-nil) once finished.
 func (p *Producer) PublishAsync(ctx context.Context, msg Message, onComplete func(err error)) error {
-	p.mu.RLock()
-	client := p.client
-	p.mu.RUnlock()
-
-	if client == nil {
-		return errors.New("transport/kafka: producer is not started")
-	}
-
 	rec, err := p.buildRecord(ctx, msg)
 	if err != nil {
 		return err
+	}
+
+	p.mu.RLock()
+	client := p.client
+	if client == nil {
+		p.mu.RUnlock()
+		return errors.New("transport/kafka: producer is not started")
 	}
 	client.Produce(ctx, rec, func(_ *kgo.Record, err error) {
 		if onComplete != nil {
 			onComplete(err)
 		}
 	})
+	p.mu.RUnlock()
 	return nil
 }
 
@@ -252,6 +252,7 @@ func (p *Producer) buildRecord(ctx context.Context, msg Message) (*kgo.Record, e
 	}
 	return &kgo.Record{
 		Topic:     topic,
+		Partition: msg.Partition,
 		Key:       msg.Key,
 		Value:     msg.Value,
 		Headers:   mergeRecordHeaders(ctx, msg.Headers),

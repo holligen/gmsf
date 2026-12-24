@@ -62,6 +62,12 @@ func TestParseServiceFlag(t *testing.T) {
 			wantFound: true,
 			wantErr:   true,
 		},
+		{
+			name:      "duplicate service flag rejected",
+			args:      []string{"-service=status", "-service=uninstall"},
+			wantFound: true,
+			wantErr:   true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -112,7 +118,7 @@ func TestConfigNormalized(t *testing.T) {
 	if _, err := (Config{}).Normalized(); err == nil {
 		t.Fatal("expected error for empty name")
 	}
-	for _, bad := range []string{"bad/name", "-flag-injection", "--root=/tmp", "..", "a;b", "svc$1"} {
+	for _, bad := range []string{"bad/name", "-flag-injection", "--root=/tmp", "..", "a;b", "svc$1", "template@"} {
 		if _, err := (Config{Name: bad}).Normalized(); err == nil {
 			t.Fatalf("expected error for invalid service name %q", bad)
 		}
@@ -180,6 +186,28 @@ func TestRenderSystemdUnit(t *testing.T) {
 	if !strings.Contains(injectedUnit, "p%%40ss") {
 		t.Fatalf("expected escaped %% specifier in ExecStart arg:\n%s", injectedUnit)
 	}
+
+	// Verify WorkingDirectory with spaces is NOT wrapped in literal quotes, $VAR is escaped to $$VAR,
+	// and trailing backslash on Description cannot swallow After=network-online.target.
+	hardenedUnit, err := RenderSystemdUnit(Config{
+		Name:             "orders-svc",
+		Description:      `Orders Service \`,
+		Executable:       "/opt/My Service/orders-svc",
+		WorkingDirectory: "/opt/My Service",
+		Arguments:        []string{"--secret=p@ss${USER}$1"},
+	})
+	if err != nil {
+		t.Fatalf("RenderSystemdUnit hardened failed: %v", err)
+	}
+	if !strings.Contains(hardenedUnit, "WorkingDirectory=/opt/My Service\n") {
+		t.Fatalf("expected unquoted WorkingDirectory with spaces:\n%s", hardenedUnit)
+	}
+	if !strings.Contains(hardenedUnit, "--secret=p@ss$${USER}$$1") {
+		t.Fatalf("expected $$ escaping for systemd env expansion:\n%s", hardenedUnit)
+	}
+	if !strings.Contains(hardenedUnit, "Description=Orders Service\nAfter=network-online.target\n") {
+		t.Fatalf("trailing backslash in Description corrupted following directive:\n%s", hardenedUnit)
+	}
 }
 
 func TestRenderLaunchdPlist(t *testing.T) {
@@ -211,5 +239,14 @@ func TestRenderLaunchdPlist(t *testing.T) {
 		if !strings.Contains(plist, want) {
 			t.Errorf("plist missing %q:\n%s", want, plist)
 		}
+	}
+
+	if _, err := RenderLaunchdPlist(Config{
+		Name:             "com.holligen.orders",
+		Executable:       "/usr/local/bin/orders-svc",
+		WorkingDirectory: "/usr/local/var/orders",
+		Arguments:        []string{"bad\x07arg"},
+	}); err == nil {
+		t.Fatal("expected control character in launchd argument to be rejected")
 	}
 }

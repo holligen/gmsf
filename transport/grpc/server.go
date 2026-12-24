@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -188,6 +187,7 @@ type Server struct {
 	mu        sync.Mutex
 	cfg       Config
 	started   bool
+	stopped   bool
 	boundAddr string
 	serveDone chan struct{}
 	errCh     chan error
@@ -223,11 +223,17 @@ func New(cfg Config, opts ...Option) (*Server, error) {
 	)
 
 	if s.cfg.TLS.Enabled {
-		reloader, err := tlsutil.NewCertReloader(s.cfg.TLS.CertFile, s.cfg.TLS.KeyFile, s.logger)
+		reloader, err := tlsutil.NewCertReloaderWithCA(
+			s.cfg.TLS.CertFile,
+			s.cfg.TLS.KeyFile,
+			s.cfg.TLS.ClientCAFile,
+			s.logger,
+			s.refreshActiveTLSFromReloader,
+		)
 		if err != nil {
 			return nil, fmt.Errorf("transport/grpc: init TLS: %w", err)
 		}
-		handshakeCfg, err := s.buildHandshakeTLSConfig(s.cfg.TLS, reloader)
+		handshakeCfg, err := s.buildHandshakeTLSConfig(s.cfg.TLS, reloader, reloader.ClientCAs())
 		if err != nil {
 			return nil, fmt.Errorf("transport/grpc: init TLS: %w", err)
 		}
@@ -250,16 +256,20 @@ func New(cfg Config, opts ...Option) (*Server, error) {
 		unaryChain = append(unaryChain,
 			RequestIDUnaryInterceptor(DefaultRequestIDMetadataKey),
 			LoggingUnaryInterceptor(s.logger),
-			RecoveryUnaryInterceptor(s.logger),
 		)
 		streamChain = append(streamChain,
 			RequestIDStreamInterceptor(DefaultRequestIDMetadataKey),
 			LoggingStreamInterceptor(s.logger),
-			RecoveryStreamInterceptor(s.logger),
 		)
 	}
 	unaryChain = append(unaryChain, s.unaryInterceptors...)
 	streamChain = append(streamChain, s.streamInterceptors...)
+	if !s.disableDefaultInterceptors {
+		// Place panic recovery innermost so custom interceptors (such as
+		// observability metrics/tracing) observe the recovered codes.Internal error.
+		unaryChain = append(unaryChain, RecoveryUnaryInterceptor(s.logger))
+		streamChain = append(streamChain, RecoveryStreamInterceptor(s.logger))
+	}
 
 	if len(unaryChain) > 0 {
 		serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryChain...))
@@ -272,7 +282,10 @@ func New(cfg Config, opts ...Option) (*Server, error) {
 	s.grpcServer = grpc.NewServer(serverOpts...)
 
 	if s.healthReg != nil {
-		grpc_health_v1.RegisterHealthServer(s.grpcServer, newHealthAdapter(s.healthReg))
+		grpc_health_v1.RegisterHealthServer(s.grpcServer, newHealthAdapter(s.healthReg, func(svcName string) bool {
+			_, ok := s.grpcServer.GetServiceInfo()[svcName]
+			return ok
+		}))
 	}
 	if s.cfg.EnableReflection {
 		reflection.Register(s.grpcServer)
@@ -281,7 +294,7 @@ func New(cfg Config, opts ...Option) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) buildHandshakeTLSConfig(tlsOpts TLSConfig, reloader *tlsutil.CertReloader) (*tls.Config, error) {
+func (s *Server) buildHandshakeTLSConfig(tlsOpts TLSConfig, reloader *tlsutil.CertReloader, caPool *x509.CertPool) (*tls.Config, error) {
 	var tlsCfg *tls.Config
 	if s.baseTLS != nil {
 		tlsCfg = s.baseTLS.Clone()
@@ -294,16 +307,11 @@ func (s *Server) buildHandshakeTLSConfig(tlsOpts TLSConfig, reloader *tlsutil.Ce
 	tlsCfg.NextProtos = ensureNextProtoH2(tlsCfg.NextProtos)
 	tlsCfg.GetCertificate = reloader.GetCertificate
 
-	if tlsOpts.ClientCAFile != "" {
-		pemBytes, err := os.ReadFile(tlsOpts.ClientCAFile)
-		if err != nil {
-			return nil, fmt.Errorf("read client CA %q: %w", tlsOpts.ClientCAFile, err)
+	if strings.TrimSpace(tlsOpts.ClientCAFile) != "" {
+		if caPool == nil {
+			return nil, fmt.Errorf("client CA pool for %q is not loaded", tlsOpts.ClientCAFile)
 		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pemBytes) {
-			return nil, fmt.Errorf("parse client CA %q: no valid PEM certificates found", tlsOpts.ClientCAFile)
-		}
-		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientCAs = caPool
 		if tlsOpts.RequireClientCert {
 			tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
 		} else if tlsCfg.ClientAuth == tls.NoClientCert {
@@ -314,6 +322,18 @@ func (s *Server) buildHandshakeTLSConfig(tlsOpts TLSConfig, reloader *tlsutil.Ce
 	}
 
 	return tlsCfg, nil
+}
+
+func (s *Server) refreshActiveTLSFromReloader() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.certReloader == nil || !s.cfg.TLS.Enabled {
+		return
+	}
+	handshakeCfg, err := s.buildHandshakeTLSConfig(s.cfg.TLS, s.certReloader, s.certReloader.ClientCAs())
+	if err == nil {
+		s.activeTLS.Store(handshakeCfg)
+	}
 }
 
 func ensureNextProtoH2(protos []string) []string {
@@ -426,11 +446,14 @@ func (s *Server) Reconfigure(cfg Config) error {
 }
 
 func (s *Server) applyTLSLocked(next TLSConfig) error {
-	handshakeCfg, err := s.buildHandshakeTLSConfig(next, s.certReloader)
-	if err != nil {
+	if err := next.Validate(); err != nil {
 		return fmt.Errorf("transport/grpc: reload TLS: %w", err)
 	}
-	if err := s.certReloader.SetPaths(next.CertFile, next.KeyFile); err != nil {
+	if err := s.certReloader.SetFiles(next.CertFile, next.KeyFile, next.ClientCAFile); err != nil {
+		return fmt.Errorf("transport/grpc: reload TLS: %w", err)
+	}
+	handshakeCfg, err := s.buildHandshakeTLSConfig(next, s.certReloader, s.certReloader.ClientCAs())
+	if err != nil {
 		return fmt.Errorf("transport/grpc: reload TLS: %w", err)
 	}
 	s.activeTLS.Store(handshakeCfg)
@@ -444,6 +467,9 @@ func (s *Server) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.stopped {
+		return errors.New("transport/grpc: cannot restart a stopped server")
+	}
 	if s.started {
 		return nil
 	}
@@ -498,6 +524,7 @@ func (s *Server) Stop(ctx context.Context) error {
 		return nil
 	}
 	s.started = false
+	s.stopped = true
 	done := s.serveDone
 	reloader := s.certReloader
 	s.serveDone = nil

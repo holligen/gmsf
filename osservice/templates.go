@@ -20,6 +20,10 @@ func RenderSystemdUnit(cfg Config) (string, error) {
 	if err := rejectNUL(norm.Arguments...); err != nil {
 		return "", err
 	}
+	workDir, err := formatSystemdWorkingDir(norm.WorkingDirectory)
+	if err != nil {
+		return "", err
+	}
 
 	desc := norm.Description
 	if desc == "" {
@@ -41,7 +45,7 @@ func RenderSystemdUnit(cfg Config) (string, error) {
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=notify\n")
 	fmt.Fprintf(&b, "ExecStart=%s\n", strings.Join(execParts, " "))
-	fmt.Fprintf(&b, "WorkingDirectory=%s\n", quoteSystemdArg(norm.WorkingDirectory))
+	fmt.Fprintf(&b, "WorkingDirectory=%s\n", workDir)
 	if norm.User != "" {
 		fmt.Fprintf(&b, "User=%s\n", escapeSystemdSpecifiers(sanitizeSingleLine(norm.User)))
 	}
@@ -62,16 +66,50 @@ func rejectNUL(vals ...string) error {
 	return nil
 }
 
+func rejectXMLControlChars(vals ...string) error {
+	for _, v := range vals {
+		for i := 0; i < len(v); i++ {
+			ch := v[i]
+			if ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r' {
+				return fmt.Errorf("osservice: invalid control character 0x%02x in launchd plist field", ch)
+			}
+		}
+	}
+	return nil
+}
+
 func escapeSystemdSpecifiers(s string) string {
 	return strings.ReplaceAll(s, "%", "%%")
 }
 
+// formatSystemdWorkingDir formats WorkingDirectory= according to systemd.exec(5)
+// (which does not unquote C-style double quotes, expands % specifiers, treats
+// leading '-'/'~' as modifiers, and treats trailing '\' as line continuation).
+func formatSystemdWorkingDir(dir string) (string, error) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return "", errors.New("osservice: working directory must not be empty")
+	}
+	if strings.ContainsAny(trimmed, "\r\n\x00") {
+		return "", errors.New("osservice: working directory must not contain newlines or NUL bytes")
+	}
+	if trimmed[0] == '-' || trimmed[0] == '~' {
+		return "", fmt.Errorf("osservice: invalid working directory %q", dir)
+	}
+	if strings.HasSuffix(trimmed, `\`) {
+		return "", fmt.Errorf("osservice: working directory %q must not end with backslash", dir)
+	}
+	return escapeSystemdSpecifiers(trimmed), nil
+}
+
 func quoteSystemdArg(s string) string {
 	s = escapeSystemdSpecifiers(s)
+	// systemd.service(5) expands $VAR / ${VAR} even inside double quotes unless $ is doubled to $$.
+	s = strings.ReplaceAll(s, "$", "$$")
 	if s == "" {
 		return `""`
 	}
-	if !strings.ContainsAny(s, " \t\r\n\"'\\$") {
+	if !strings.ContainsAny(s, " \t\r\n\"'\\") {
 		return s
 	}
 	var b strings.Builder
@@ -100,7 +138,12 @@ func quoteSystemdArg(s string) string {
 func sanitizeSingleLine(s string) string {
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
-	return strings.TrimSpace(s)
+	s = strings.TrimSpace(s)
+	// Strip trailing backslashes so systemd.syntax(7) cannot treat the line as a continuation.
+	for strings.HasSuffix(s, `\`) {
+		s = strings.TrimSpace(strings.TrimSuffix(s, `\`))
+	}
+	return s
 }
 
 // RenderLaunchdPlist generates a macOS launchd property list (.plist) XML document for cfg.
@@ -109,10 +152,10 @@ func RenderLaunchdPlist(cfg Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := rejectNUL(norm.Executable, norm.WorkingDirectory, norm.Description, norm.User); err != nil {
+	if err := rejectXMLControlChars(norm.Name, norm.Executable, norm.WorkingDirectory, norm.Description, norm.User); err != nil {
 		return "", err
 	}
-	if err := rejectNUL(norm.Arguments...); err != nil {
+	if err := rejectXMLControlChars(norm.Arguments...); err != nil {
 		return "", err
 	}
 

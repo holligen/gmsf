@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/holligen/gmsf/app"
+	"github.com/holligen/gmsf/middleware"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"net/http"
+	"net/http/httptest"
 )
 
 // Compile-time checks that Consumer and Producer satisfy app.Component / app.RuntimeErrorer.
@@ -29,14 +32,21 @@ func discardLogger() *slog.Logger {
 type fakeConsumerClient struct {
 	batches chan kgo.Fetches
 
-	mu        sync.Mutex
-	committed []*kgo.Record
-	closed    bool
+	mu         sync.Mutex
+	committed  []*kgo.Record
+	paused     map[string][]int32
+	resumed    map[string][]int32
+	setOffsets map[string]map[int32]kgo.EpochOffset
+	onCommit   func(*kgo.Record)
+	closed     bool
 }
 
 func newFakeConsumerClient() *fakeConsumerClient {
 	return &fakeConsumerClient{
-		batches: make(chan kgo.Fetches, 8),
+		batches:    make(chan kgo.Fetches, 8),
+		paused:     make(map[string][]int32),
+		resumed:    make(map[string][]int32),
+		setOffsets: make(map[string]map[int32]kgo.EpochOffset),
 	}
 }
 
@@ -50,6 +60,11 @@ func (f *fakeConsumerClient) PollFetches(ctx context.Context) kgo.Fetches {
 }
 
 func (f *fakeConsumerClient) CommitRecords(_ context.Context, rs ...*kgo.Record) error {
+	for _, r := range rs {
+		if f.onCommit != nil {
+			f.onCommit(r)
+		}
+	}
 	f.mu.Lock()
 	f.committed = append(f.committed, rs...)
 	f.mu.Unlock()
@@ -58,6 +73,36 @@ func (f *fakeConsumerClient) CommitRecords(_ context.Context, rs ...*kgo.Record)
 
 func (f *fakeConsumerClient) CommitUncommittedOffsets(context.Context) error {
 	return nil
+}
+
+func (f *fakeConsumerClient) PauseFetchPartitions(tps map[string][]int32) map[string][]int32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for t, ps := range tps {
+		f.paused[t] = append(f.paused[t], ps...)
+	}
+	return f.paused
+}
+
+func (f *fakeConsumerClient) ResumeFetchPartitions(tps map[string][]int32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for t, ps := range tps {
+		f.resumed[t] = append(f.resumed[t], ps...)
+	}
+}
+
+func (f *fakeConsumerClient) SetOffsets(offsets map[string]map[int32]kgo.EpochOffset) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for t, pm := range offsets {
+		if f.setOffsets[t] == nil {
+			f.setOffsets[t] = make(map[int32]kgo.EpochOffset)
+		}
+		for p, eo := range pm {
+			f.setOffsets[t][p] = eo
+		}
+	}
 }
 
 func (f *fakeConsumerClient) Close() {
@@ -215,17 +260,39 @@ func TestConsumerCommitPolicyHeadersAndPanicRecovery(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	fake.batches <- makeFetchBatch("events",
-		&kgo.Record{
-			Topic:   "events",
-			Offset:  1,
-			Key:     []byte("ok"),
-			Value:   []byte("payload-1"),
-			Headers: []kgo.RecordHeader{{Key: DefaultRequestIDHeader, Value: []byte("req-xyz")}},
+	fake.batches <- kgo.Fetches{
+		{
+			Topics: []kgo.FetchTopic{
+				{
+					Topic: "events",
+					Partitions: []kgo.FetchPartition{
+						{
+							Partition: 0,
+							Records: []*kgo.Record{
+								{
+									Topic:     "events",
+									Partition: 0,
+									Offset:    1,
+									Key:       []byte("ok"),
+									Value:     []byte("payload-1"),
+									Headers:   []kgo.RecordHeader{{Key: DefaultRequestIDHeader, Value: []byte("req-xyz")}},
+								},
+								{Topic: "events", Partition: 0, Offset: 2, Key: []byte("fail"), Value: []byte("payload-2")},
+								// Undispatched record after failure on Partition 0 must be skipped until rewind.
+								{Topic: "events", Partition: 0, Offset: 3, Key: []byte("skipped-after-fail"), Value: []byte("payload-skip")},
+							},
+						},
+						{
+							Partition: 1,
+							Records: []*kgo.Record{
+								{Topic: "events", Partition: 1, Offset: 1, Key: []byte("panic"), Value: []byte("payload-3")},
+							},
+						},
+					},
+				},
+			},
 		},
-		&kgo.Record{Topic: "events", Offset: 2, Key: []byte("fail"), Value: []byte("payload-2")},
-		&kgo.Record{Topic: "events", Offset: 3, Key: []byte("panic"), Value: []byte("payload-3")},
-	)
+	}
 
 	select {
 	case <-allProcessed:
@@ -582,5 +649,223 @@ func TestProducerPreservesTimestamp(t *testing.T) {
 	defer fake.mu.Unlock()
 	if len(fake.produced) != 1 || !fake.produced[0].Timestamp.Equal(ts) {
 		t.Fatalf("expected record Timestamp=%v, got %+v", ts, fake.produced)
+	}
+}
+
+func TestCrossTransportRequestIDFailurePoliciesMonotonicCommitsAndRebalanceReset(t *testing.T) {
+	t.Parallel()
+
+	// 1. Cross-transport correlation: HTTP middleware.RequestID propagates automatically into Kafka Producer.Publish.
+	fakeProd := &fakeProducerClient{}
+	prodCfg := DefaultProducerConfig()
+	prodCfg.Brokers = []string{"localhost:9092"}
+	prodCfg.DefaultTopic = "orders"
+	prod, err := NewProducer(prodCfg, WithProducerLogger(discardLogger()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prod.clientFactory = func([]kgo.Opt) (producerClient, error) { return fakeProd, nil }
+	if err := prod.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prod.Stop(context.Background()) }()
+
+	httpHandler := middleware.RequestID("")(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if err := prod.Publish(r.Context(), Message{Partition: 3, Value: []byte("order")}); err != nil {
+			t.Errorf("Publish from HTTP handler: %v", err)
+		}
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/orders", nil)
+	req.Header.Set(middleware.DefaultRequestIDHeader, "http-to-kafka-req-42")
+	httpHandler.ServeHTTP(httptest.NewRecorder(), req)
+
+	fakeProd.mu.Lock()
+	if len(fakeProd.produced) != 1 || fakeProd.produced[0].Partition != 3 {
+		fakeProd.mu.Unlock()
+		t.Fatalf("expected 1 produced record on partition 3, got %+v", fakeProd.produced)
+	}
+	var gotHeaderID string
+	for _, h := range fakeProd.produced[0].Headers {
+		if h.Key == DefaultRequestIDHeader {
+			gotHeaderID = string(h.Value)
+		}
+	}
+	fakeProd.mu.Unlock()
+	if gotHeaderID != "http-to-kafka-req-42" {
+		t.Fatalf("expected HTTP X-Request-ID to propagate into Kafka header, got %q", gotHeaderID)
+	}
+
+	// 2. FailureRetryPartition pauses partition, rewinds offset via SetOffsets, and resumes after RetryBackoff.
+	retryFake := newFakeConsumerClient()
+	retryCfg := DefaultConsumerConfig()
+	retryCfg.Brokers = []string{"localhost:9092"}
+	retryCfg.GroupID = "retry-group"
+	retryCfg.Topics = []string{"jobs"}
+	retryCfg.RetryBackoff = 25 * time.Millisecond
+
+	var attempts atomic.Int32
+	recoveredDone := make(chan struct{})
+	retryConsumer, err := NewConsumer(retryCfg, func(_ context.Context, msg Message) error {
+		if msg.Offset == 5 && attempts.Add(1) == 1 {
+			return errors.New("transient db error")
+		}
+		if msg.Offset == 6 {
+			close(recoveredDone)
+		}
+		return nil
+	}, WithConsumerLogger(discardLogger()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryConsumer.clientFactory = func([]kgo.Opt) (consumerClient, error) { return retryFake, nil }
+	if err := retryConsumer.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	retryFake.batches <- makeFetchBatch("jobs",
+		&kgo.Record{Topic: "jobs", Partition: 0, Offset: 5, LeaderEpoch: 2},
+		&kgo.Record{Topic: "jobs", Partition: 0, Offset: 6, LeaderEpoch: 2},
+	)
+
+	// Wait for Pause + SetOffsets(5) + Resume after 25ms RetryBackoff.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		retryFake.mu.Lock()
+		resumed := len(retryFake.resumed["jobs"]) > 0
+		eo := retryFake.setOffsets["jobs"][0]
+		retryFake.mu.Unlock()
+		if resumed && eo.Offset == 5 && eo.Epoch == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	retryFake.mu.Lock()
+	if len(retryFake.paused["jobs"]) == 0 || len(retryFake.resumed["jobs"]) == 0 || retryFake.setOffsets["jobs"][0].Offset != 5 {
+		retryFake.mu.Unlock()
+		_ = retryConsumer.Stop(context.Background())
+		t.Fatalf("expected pause, SetOffsets(5), and resume; paused=%v setOffsets=%v resumed=%v",
+			retryFake.paused, retryFake.setOffsets, retryFake.resumed)
+	}
+	retryFake.mu.Unlock()
+
+	// Deliver re-fetched batch from offset 5 -> succeeds and commits through offset 6.
+	retryFake.batches <- makeFetchBatch("jobs",
+		&kgo.Record{Topic: "jobs", Partition: 0, Offset: 5, LeaderEpoch: 2},
+		&kgo.Record{Topic: "jobs", Partition: 0, Offset: 6, LeaderEpoch: 2},
+	)
+	select {
+	case <-recoveredDone:
+	case <-time.After(2 * time.Second):
+		_ = retryConsumer.Stop(context.Background())
+		t.Fatal("timed out waiting for retried partition records")
+	}
+	_ = retryConsumer.Stop(context.Background())
+
+	// 3. FailureStopConsumer emits fatal error on Err() without committing failed record.
+	stopFake := newFakeConsumerClient()
+	stopCfg := DefaultConsumerConfig()
+	stopCfg.Brokers = []string{"localhost:9092"}
+	stopCfg.GroupID = "stop-group"
+	stopCfg.Topics = []string{"critical"}
+	stopCfg.FailurePolicy = FailureStopConsumer
+	stopConsumer, err := NewConsumer(stopCfg, func(context.Context, Message) error {
+		return errors.New("poison record")
+	}, WithConsumerLogger(discardLogger()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopConsumer.clientFactory = func([]kgo.Opt) (consumerClient, error) { return stopFake, nil }
+	_ = stopConsumer.Start(context.Background())
+	stopFake.batches <- makeFetchBatch("critical", &kgo.Record{Topic: "critical", Partition: 0, Offset: 9})
+	select {
+	case fatalErr := <-stopConsumer.Err():
+		if fatalErr == nil {
+			t.Fatal("expected non-nil fatal error on FailureStopConsumer")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for FailureStopConsumer Err()")
+	}
+	_ = stopConsumer.Stop(context.Background())
+
+	// 4. FailureSkipAndCommit advances watermark past failed record; tracker revocation clears stale failure state;
+	// and concurrent commit serialization prevents stale offset 10 from overwriting newer offset 11.
+	skipFake := newFakeConsumerClient()
+	commit10Entered := make(chan struct{})
+	releaseCommit10 := make(chan struct{})
+	var commit10Once sync.Once
+	skipFake.onCommit = func(r *kgo.Record) {
+		if r.Offset == 10 {
+			commit10Once.Do(func() {
+				close(commit10Entered)
+				<-releaseCommit10
+			})
+		}
+	}
+
+	skipCfg := DefaultConsumerConfig()
+	skipCfg.Brokers = []string{"localhost:9092"}
+	skipCfg.GroupID = "skip-group"
+	skipCfg.Topics = []string{"dlq-source"}
+	skipCfg.Concurrency = 2
+	skipCfg.FailurePolicy = FailureSkipAndCommit
+
+	offset10Done := make(chan struct{})
+	allDone := make(chan struct{})
+	var processed atomic.Int32
+	skipConsumer, err := NewConsumer(skipCfg, func(_ context.Context, msg Message) error {
+		defer func() {
+			if processed.Add(1) == 2 {
+				close(allDone)
+			}
+		}()
+		if msg.Offset == 10 {
+			close(offset10Done)
+			return errors.New("skip me to DLQ")
+		}
+		<-offset10Done
+		return nil
+	}, WithConsumerLogger(discardLogger()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipConsumer.clientFactory = func([]kgo.Opt) (consumerClient, error) { return skipFake, nil }
+	_ = skipConsumer.Start(context.Background())
+	skipFake.batches <- makeFetchBatch("dlq-source",
+		&kgo.Record{Topic: "dlq-source", Partition: 0, Offset: 10},
+		&kgo.Record{Topic: "dlq-source", Partition: 0, Offset: 11},
+	)
+	<-commit10Entered
+	<-allDone
+	close(releaseCommit10)
+	_ = skipConsumer.Stop(context.Background())
+
+	skipFake.mu.Lock()
+	nCommits := len(skipFake.committed)
+	var prevOff int64 = -1
+	for _, rec := range skipFake.committed {
+		if rec.Offset <= prevOff {
+			skipFake.mu.Unlock()
+			t.Fatalf("committed offsets regressed out of order: %+v", skipFake.committed)
+		}
+		prevOff = rec.Offset
+	}
+	skipFake.mu.Unlock()
+	if nCommits == 0 || prevOff != 11 {
+		t.Fatalf("expected FailureSkipAndCommit monotonic watermark to reach 11, got last=%d count=%d", prevOff, nCommits)
+	}
+
+	// Verify rebalance revocation clears stale failedAt so reassignment at a higher offset commits normally.
+	tr := newOffsetCommitTracker()
+	r100 := &kgo.Record{Topic: "orders", Partition: 0, Offset: 100}
+	_, _ = tr.tryTrackForDispatch(r100)
+	_, _, _ = tr.markFailed(r100, false)
+	tr.waitInFlightAndRevoke(context.Background(), map[string][]int32{"orders": {0}}, false)
+
+	r200 := &kgo.Record{Topic: "orders", Partition: 0, Offset: 200}
+	if _, ok := tr.tryTrackForDispatch(r200); !ok {
+		t.Fatal("expected reassigned partition after revocation to accept offset 200")
+	}
+	if _, toCommit, _ := tr.markSucceeded(r200); toCommit == nil || toCommit.Offset != 200 {
+		t.Fatalf("expected offset 200 to commit after revocation cleared stale failedAt=100, got %+v", toCommit)
 	}
 }

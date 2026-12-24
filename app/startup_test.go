@@ -278,3 +278,107 @@ func TestBuilderSetStartupTimeoutOverridesAppOption(t *testing.T) {
 		t.Fatalf("expected Builder.SetStartupTimeout(5s) to override 50ms option, got remaining=%v", probe.gotRemaining)
 	}
 }
+
+type shutdownBudgetComponent struct {
+	name          string
+	blockUntilEnd bool
+	startErr      error
+	healthErr     error
+	gotStopBudget time.Duration
+}
+
+func (c *shutdownBudgetComponent) Name() string { return c.name }
+func (c *shutdownBudgetComponent) Start(context.Context) error {
+	return c.startErr
+}
+func (c *shutdownBudgetComponent) CheckHealth(context.Context) error {
+	return c.healthErr
+}
+func (c *shutdownBudgetComponent) Stop(ctx context.Context) error {
+	if dl, ok := ctx.Deadline(); ok {
+		c.gotStopBudget = time.Until(dl)
+	}
+	if c.blockUntilEnd {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func TestShutdownPerStepFloorPerComponentOverrideDuplicateNamesAndRollbackHealthCleanup(t *testing.T) {
+	t.Parallel()
+
+	// 1. Stalled outer component exhausts ShutdownTimeout (60ms), while inner components
+	// receive the configured default per-step floor (120ms) or per-component override (350ms).
+	producer := &shutdownBudgetComponent{name: "producer"}
+	cache := &shutdownBudgetComponent{name: "cache"}
+	stalledHTTP := &shutdownBudgetComponent{name: "http", blockUntilEnd: true}
+	var hookBudget time.Duration
+
+	a := New(
+		WithName("shutdown-floor-test"),
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(immediateCancelHost{}),
+		WithDisableCLI(),
+		WithShutdownTimeout(60*time.Millisecond),
+		WithShutdownStepTimeout(120*time.Millisecond),
+		WithComponents(
+			WithComponentStopTimeout(producer, 350*time.Millisecond),
+			cache,
+			stalledHTTP,
+		),
+		WithShutdown(func(ctx context.Context) error {
+			if dl, ok := ctx.Deadline(); ok {
+				hookBudget = time.Until(dl)
+			}
+			return nil
+		}),
+	)
+
+	err := a.Run(context.Background())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded from stalledHTTP, got %v", err)
+	}
+	if cache.gotStopBudget < 80*time.Millisecond {
+		t.Fatalf("expected cache to receive ~120ms default step floor after stalledHTTP exhausted budget, got %v", cache.gotStopBudget)
+	}
+	if producer.gotStopBudget < 250*time.Millisecond {
+		t.Fatalf("expected producer per-component override (~350ms), got %v", producer.gotStopBudget)
+	}
+	if hookBudget < 80*time.Millisecond {
+		t.Fatalf("expected shutdown hook to receive ~120ms default step floor, got %v", hookBudget)
+	}
+
+	// 2. Duplicate component names must fail fast before starting workloads.
+	var firstStarted bool
+	dup1 := &startupSpyComponent{name: "same", mu: new(sync.Mutex), events: new([]string)}
+	dup2 := &startupSpyComponent{name: "same", mu: new(sync.Mutex), events: new([]string)}
+	dupApp := New(
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(immediateCancelHost{}),
+		WithDisableCLI(),
+		WithComponents(dup1, dup2),
+		WithOnReady(func() { firstStarted = true }),
+	)
+	if err := dupApp.Run(context.Background()); err == nil || firstStarted || len(*dup1.events) != 0 {
+		t.Fatalf("expected duplicate component name fail-fast before Start, err=%v events=%v", err, *dup1.events)
+	}
+
+	// 3. Startup failure rollback must unregister auto-added HealthChecker from health.Registry.
+	reg := health.New()
+	healthyComp := &shutdownBudgetComponent{name: "db", healthErr: errors.New("stopped-db")}
+	failingComp := &shutdownBudgetComponent{name: "broker", startErr: errors.New("dial error")}
+	rbApp := New(
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(immediateCancelHost{}),
+		WithDisableCLI(),
+		WithHealth(reg),
+		WithComponents(healthyComp, failingComp),
+	)
+	if err := rbApp.Run(context.Background()); err == nil {
+		t.Fatal("expected startup error")
+	}
+	if reg.HasReadinessCheck("db") {
+		t.Fatal("expected rolled-back component 'db' health check to be removed from health.Registry")
+	}
+}

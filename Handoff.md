@@ -5,26 +5,22 @@
 ---
 
 ## Current State
-- **Completed (`v0.1.0` Ready — Feature-Organized Examples & Product-Wide Declarative Hot-Reload):**
-  - **Config & Declarative Hot-Reload (`config/`):** Type-inferred `config.Load(ctx, defaults, opts...)` (non-generic `Option`s), `Manager.SetLogger`, `Section[S]` projections (`NewSection`), `Reconfigurable[S]`, `RestartRequired` field warnings, `config.Bind` / `BindFunc`, and `config.WarnImmutable` (`ADR-0008`).
-  - **Full Dynamic Logging (`logging/`):** `Logger.Reconfigure(logging.Config)` hot-reloads `level`, `add_source`, `console` (`enabled`/`format`), and `file` (`enabled`/`path`/`format`/`rotation.*`) atomically; generation-cached `swappableHandler` inside `contextHandler` propagates live handler swaps to existing `Slog()` and `.With(...)`/`.WithGroup(...)` child loggers while reusing open `*rotatingWriter` handles on same-path updates.
-  - **OS-Service (`osservice/`) & Kernel (`app/`, `gmsf.go`):** Native `systemd`/`sd_notify`, Windows SCM, macOS `launchd`, deferred `gmsf.WithStartup` / `WithShutdown`.
-  - **HTTP, Middleware & Health (`health/`, `middleware/`, `transport/http/`):** Dynamic `TimeoutFunc` & `MaxBodyBytesFunc`, `http.Server.Reconfigure(http.Config)` with live TLS cert/key path migration (`internal/tlsutil.CertReloader.SetPaths`) preserving HTTP/2 ALPN + `RestartRequiredFields()`.
-  - **gRPC (`transport/grpc/`) & Kafka (`transport/kafka/`):** `grpc.Server.Reconfigure(grpc.Config)` with atomic `GetConfigForClient` hot-reloading server cert/key paths, mTLS `ClientCAFile`, and `RequireClientCert` (preserving `"h2"` ALPN); pure-Go `franz-go` Kafka consumer/producer with contiguous offset watermarks.
-  - **Scheduler (`scheduler/`), Observability (`observability/`) & Resilience (`resilience/`):** `scheduler.JobConfig` + `(*Job).Reconfigure` / `EveryTarget` / `CronTarget`; pure-data `RateLimitConfig`, `BreakerConfig`, `RetryConfig` with `Validate()` and `Reconfigure()` on `RateLimiter`, `CircuitBreaker`, and `Retryer`.
-  - **Feature Examples (`examples/`) & Testing (`testing/`):** Reorganized by feature (`config-logging`, `os-service`, `http-server`, `grpc-server`, `kafka`, `scheduler`, `observability`, `resilience`, and `full-microservice` with declarative hot-reload E2E tests).
+- **Completed (`v0.1.0` Hardened — Full Security, Concurrency & Reliability Audit Remediation / `ADR-0009`):**
+  - **Lifecycle & OS-Service (`gmsf.go`, `app/`, `osservice/`, `health/`):** Configurable per-step shutdown floor (`WithShutdownStepTimeout`, default `min(2s, ShutdownTimeout)`) + per-component override (`StopTimeoutProvider`, `WithComponentStopTimeout`), fail-fast duplicate component name detection, startup panic/rollback `health.Registry` check cleanup (`RemoveChecker`), `WithWorkingDirectory` / `WithWatchdogInterval`, systemd `WorkingDirectory=` unquoted formatting + `$$` env escaping + trailing `\` stripping, macOS `LaunchAgents` `UserName` guard + XML control-char rejection, and Windows SCM `(true, 1)` service-specific exit codes + `WaitHint`/`CheckPoint`.
+  - **Config & Logging (`config/`, `logging/`):** `WithStrictDecoding()` + `WithMaxFileBytes` (16 MiB default), single-read `reload()` (no TOCTOU double read), panic-safe `OnChange` notification draining, deep-cloned reference snapshots on `Manager.Get()` with cycle-safe `deepClone`, shared cross-transport `logging.WithRequestID` / `RequestIDFromContext`, collision-sequenced log rotation backups, `MaxSizeMB` overflow clamping, and `os.SameFile` writer reuse on `Logger.Reconfigure`.
+  - **Transports, Middleware & Observability (`transport/*`, `middleware/`, `observability/`, `internal/tlsutil/`):** `httptransport.DisableTimeout` (`-1`) opt-out for SSE/streaming, `defer observability.SetMatchedRoute` on panics, `http.Flusher`/`http.Hijacker` pass-throughs, innermost gRPC `Recovery` interceptor placement, `internal/tlsutil` disk & symlink watching for `client_ca_file` (+ `reloader_test.go`), `grpc.health.v1` `codes.NotFound` for unknown service names, `UnknownServiceHandler` `/unknown` metric cardinality guard, and Kafka `FailurePolicy` (`FailureRetryPartition` pause/seek/backoff default, `FailureStopConsumer`, `FailureSkipAndCommit`) with serialized monotonic offset commits and rebalance revocation hooks.
+  - **Scheduler, Resilience & Examples (`scheduler/`, `resilience/`, `examples/`):** Anchored jitter cadence (no drift/skipped ticks), panic-safe `CircuitBreaker.Execute` (`HalfOpen` slot release) + FIFO transition callbacks, `Retry` `MaxInterval`-bounded jitter, FIFO `RateLimiter.Wait` token reservation with cancel refund, and hardened `examples/`.
 - **Repository:** `github.com/holligen/gmsf` (`go 1.27.4`, zero CGO).
-  - **Git:** Initialized on `main` (uncommitted working tree, no remote yet).
 
 ## Verified Baseline (All Green)
 - `gofmt -l .` (clean)
 - `go vet ./...`
-- `go test -race -count=1 ./...` (`app`, `config`, `examples/full-microservice`, `health`, `logging`, `middleware`, `observability`, `osservice`, `resilience`, `scheduler`, `testing`, `transport/grpc`, `transport/http`, `transport/kafka`)
+- `go test -race -count=1 ./...` (including `internal/tlsutil` and all 15 audit regression suites)
 - `CGO_ENABLED=0 GOOS=linux|windows|darwin go build ./...`
 
 ## Cold-Start Reading Plan for Next Agent
 1. Do **not** re-read `AGENTS.md` if already auto-loaded in `<user_rules>`.
-2. Read **`Roadmap.md`** (`v0.1.0` tag or Post-`v0.1.0` Backlog transports) and **`Design.md`** / **`Decisions.md`** (index first) as needed.
+2. Read **`Roadmap.md`** (`v0.1.0` tag or Post-`v0.1.0` Backlog transports) and **`Decisions.md`** (ADR Index lines 1–25 first) as needed.
 
 ## Next Steps
-- Create initial git commit and `v0.1.0` tag upon user confirmation, or start any selected Post-`v0.1.0` backlog transport (`websocket`, `net`, `fileserver`, `nats`, `rabbitmq`).
+- Commit hardened baseline and tag `v0.1.0` upon user confirmation, or implement selected Post-`v0.1.0` backlog transports (`websocket`, `net`, `fileserver`, `nats`, `rabbitmq`).

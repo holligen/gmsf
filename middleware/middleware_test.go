@@ -1,10 +1,13 @@
 package middleware
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -201,5 +204,71 @@ func TestDynamicTimeoutFuncAndMaxBodyBytesFunc(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("123456789012")))
 	if w.Code != http.StatusOK || sawDeadline {
 		t.Fatalf("expected 200 without deadline after dynamic update, got code=%d deadline=%v", w.Code, sawDeadline)
+	}
+}
+
+type hijackableRecorder struct {
+	*httptest.ResponseRecorder
+	hijacked    bool
+	wroteStatus int
+}
+
+func (h *hijackableRecorder) WriteHeader(code int) {
+	h.wroteStatus = code
+	h.ResponseRecorder.WriteHeader(code)
+}
+
+func (h *hijackableRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h.hijacked = true
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, bufio.NewReadWriter(bufio.NewReader(c1), bufio.NewWriter(c1)), nil
+}
+
+func TestStatusWriterFlusherHijackerAndPanicAfterHijack(t *testing.T) {
+	t.Parallel()
+
+	var flushed bool
+	flushChain := Chain(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			f, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("expected wrapped ResponseWriter to satisfy http.Flusher directly")
+				return
+			}
+			f.Flush()
+			flushed = true
+		}),
+		AccessLog(slog.New(slog.DiscardHandler)),
+		Recovery(slog.New(slog.DiscardHandler)),
+	)
+	rec := httptest.NewRecorder()
+	flushChain.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse", nil))
+	if !flushed || !rec.Flushed {
+		t.Fatalf("expected direct http.Flusher assertion and flush propagation; flushed=%v rec.Flushed=%v", flushed, rec.Flushed)
+	}
+
+	// Hijack followed by panic must NOT attempt to write a 500 header to the hijacked writer.
+	hijackChain := Chain(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("expected wrapped ResponseWriter to satisfy http.Hijacker directly")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("Hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+			panic("ws post-hijack panic")
+		}),
+		Recovery(slog.New(slog.DiscardHandler)),
+	)
+	hjRec := &hijackableRecorder{ResponseRecorder: httptest.NewRecorder()}
+	hijackChain.ServeHTTP(hjRec, httptest.NewRequest(http.MethodGet, "/ws", nil))
+	if !hjRec.hijacked || hjRec.wroteStatus == http.StatusInternalServerError {
+		t.Fatalf("expected hijacked connection without 500 header write; hijacked=%v wroteStatus=%d", hjRec.hijacked, hjRec.wroteStatus)
 	}
 }

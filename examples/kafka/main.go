@@ -44,11 +44,11 @@ func main() {
 	consumer, err := kafkatransport.NewConsumer(
 		consCfg,
 		func(ctx context.Context, msg kafkatransport.Message) error {
+			// request_id is automatically injected into InfoContext records by gmsf's contextHandler.
 			log.Slog().InfoContext(ctx, "consumed kafka message",
 				"topic", msg.Topic,
 				"partition", msg.Partition,
 				"offset", msg.Offset,
-				"request_id", kafkatransport.RequestIDFromContext(ctx),
 			)
 			// Forward processed event with automatic context header propagation.
 			return producer.Publish(ctx, kafkatransport.Message{

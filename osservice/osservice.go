@@ -79,7 +79,7 @@ func (c Config) Normalized() (Config, error) {
 		return c, fmt.Errorf("osservice: invalid service name %q (must start with alphanumeric and contain only [A-Za-z0-9._@-])", c.Name)
 	}
 	c.User = strings.TrimSpace(c.User)
-	if strings.ContainsAny(c.User, " \t\r\n\x00") {
+	if strings.ContainsAny(c.User, " \t\r\n\x00\\") {
 		return c, fmt.Errorf("osservice: invalid service user %q", c.User)
 	}
 	if strings.TrimSpace(c.DisplayName) == "" {
@@ -100,6 +100,9 @@ func (c Config) Normalized() (Config, error) {
 
 func isValidServiceName(name string) bool {
 	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	if name[len(name)-1] == '@' {
 		return false
 	}
 	first := name[0]
@@ -158,11 +161,17 @@ func ParseServiceFlag(args []string) (Action, []string, bool, error) {
 		}
 
 		if val, ok := cutServiceEq(arg); ok {
+			if found {
+				return "", nil, true, errors.New("osservice: duplicate -service flag")
+			}
 			found = true
 			rawVal = val
 			continue
 		}
 		if arg == "-service" || arg == "--service" {
+			if found {
+				return "", nil, true, errors.New("osservice: duplicate -service flag")
+			}
 			found = true
 			if i+1 >= len(args) {
 				return "", nil, true, errors.New("osservice: -service flag requires a value (install|uninstall|start|stop|status|run)")

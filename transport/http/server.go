@@ -17,7 +17,15 @@ import (
 	"github.com/holligen/gmsf/observability"
 )
 
+// DisableTimeout is a sentinel negative duration (any negative duration is accepted)
+// that explicitly disables an HTTP server timeout (setting the underlying net/http.Server
+// field to 0) for long-lived SSE, streaming, or large download workloads, while 0
+// inherits DefaultConfig()'s hardened timeout.
+const DisableTimeout time.Duration = -1
+
 // Config configures the HTTP(S) transport server.
+// Zero timeout fields inherit hardened defaults from DefaultConfig(); negative
+// durations (such as DisableTimeout or "-1s" in YAML) explicitly disable that timeout.
 type Config struct {
 	Addr              string        `yaml:"addr" json:"addr" env:"ADDR"`
 	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout" json:"read_header_timeout" env:"READ_HEADER_TIMEOUT"`
@@ -46,11 +54,9 @@ func (c TLSConfig) Validate() error {
 	return nil
 }
 
-// Validate checks Config values for invalid negative timeouts/limits and TLS consistency.
+// Validate checks Config values for invalid negative limits and TLS consistency.
+// Negative timeout values are valid and explicitly disable that timeout.
 func (c Config) Validate() error {
-	if c.ReadHeaderTimeout < 0 || c.ReadTimeout < 0 || c.WriteTimeout < 0 || c.IdleTimeout < 0 {
-		return errors.New("transport/http: timeouts must be >= 0")
-	}
 	if c.MaxHeaderBytes < 0 {
 		return errors.New("transport/http: max_header_bytes must be >= 0")
 	}
@@ -69,23 +75,32 @@ func DefaultConfig() Config {
 	}
 }
 
+func normalizeTimeout(val, def time.Duration) time.Duration {
+	if val < 0 {
+		return DisableTimeout
+	}
+	if val == 0 {
+		return def
+	}
+	return val
+}
+
+func effectiveHTTPTimeout(d time.Duration) time.Duration {
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
 func (c Config) withDefaults() Config {
 	def := DefaultConfig()
 	if c.Addr == "" {
 		c.Addr = def.Addr
 	}
-	if c.ReadHeaderTimeout <= 0 {
-		c.ReadHeaderTimeout = def.ReadHeaderTimeout
-	}
-	if c.ReadTimeout <= 0 {
-		c.ReadTimeout = def.ReadTimeout
-	}
-	if c.WriteTimeout <= 0 {
-		c.WriteTimeout = def.WriteTimeout
-	}
-	if c.IdleTimeout <= 0 {
-		c.IdleTimeout = def.IdleTimeout
-	}
+	c.ReadHeaderTimeout = normalizeTimeout(c.ReadHeaderTimeout, def.ReadHeaderTimeout)
+	c.ReadTimeout = normalizeTimeout(c.ReadTimeout, def.ReadTimeout)
+	c.WriteTimeout = normalizeTimeout(c.WriteTimeout, def.WriteTimeout)
+	c.IdleTimeout = normalizeTimeout(c.IdleTimeout, def.IdleTimeout)
 	if c.MaxHeaderBytes <= 0 {
 		c.MaxHeaderBytes = def.MaxHeaderBytes
 	}
@@ -354,8 +369,10 @@ func (s *Server) Start(ctx context.Context) error {
 		baseHandler = s.customHandler
 	}
 	rootHandler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			observability.SetMatchedRoute(r.Context(), r.Pattern)
+		}()
 		baseHandler.ServeHTTP(w, r)
-		observability.SetMatchedRoute(r.Context(), r.Pattern)
 	}))
 	if len(s.middlewares) > 0 {
 		rootHandler = middleware.Chain(rootHandler, s.middlewares...)
@@ -388,10 +405,10 @@ func (s *Server) Start(ctx context.Context) error {
 
 	srv := &http.Server{
 		Handler:           rootHandler,
-		ReadHeaderTimeout: s.cfg.ReadHeaderTimeout,
-		ReadTimeout:       s.cfg.ReadTimeout,
-		WriteTimeout:      s.cfg.WriteTimeout,
-		IdleTimeout:       s.cfg.IdleTimeout,
+		ReadHeaderTimeout: effectiveHTTPTimeout(s.cfg.ReadHeaderTimeout),
+		ReadTimeout:       effectiveHTTPTimeout(s.cfg.ReadTimeout),
+		WriteTimeout:      effectiveHTTPTimeout(s.cfg.WriteTimeout),
+		IdleTimeout:       effectiveHTTPTimeout(s.cfg.IdleTimeout),
 		MaxHeaderBytes:    s.cfg.MaxHeaderBytes,
 		TLSConfig:         tlsCfg,
 	}

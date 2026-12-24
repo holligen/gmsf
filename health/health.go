@@ -136,6 +136,42 @@ func (r *Registry) AddChecker(name string, c Checker) {
 	r.AddReadinessCheck(name, c.CheckHealth)
 }
 
+// HasReadinessCheck reports whether a readiness check is currently registered under name.
+func (r *Registry) HasReadinessCheck(name string) bool {
+	if name == "" {
+		return false
+	}
+	r.mu.RLock()
+	_, ok := r.readinessChecks[name]
+	r.mu.RUnlock()
+	return ok
+}
+
+// RemoveLivenessCheck unregisters the named liveness check if present.
+func (r *Registry) RemoveLivenessCheck(name string) {
+	if name == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.livenessChecks, name)
+	r.mu.Unlock()
+}
+
+// RemoveReadinessCheck unregisters the named readiness check if present.
+func (r *Registry) RemoveReadinessCheck(name string) {
+	if name == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.readinessChecks, name)
+	r.mu.Unlock()
+}
+
+// RemoveChecker unregisters the readiness check previously added under name.
+func (r *Registry) RemoveChecker(name string) {
+	r.RemoveReadinessCheck(name)
+}
+
 // CheckLiveness evaluates the liveness flag and all registered liveness checks.
 func (r *Registry) CheckLiveness(ctx context.Context) (Report, bool) {
 	if ctx == nil {

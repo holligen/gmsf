@@ -44,6 +44,10 @@ func Install(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	// UserName is only valid for system-wide LaunchDaemons (root), not per-user LaunchAgents.
+	if os.Geteuid() != 0 {
+		norm.User = ""
+	}
 	plist, err := RenderLaunchdPlist(norm)
 	if err != nil {
 		return err
@@ -115,8 +119,11 @@ func Status(ctx context.Context, cfg Config) (string, error) {
 	if err != nil {
 		return "stopped", nil
 	}
-	if strings.Contains(string(out), `"PID"`) {
-		return "running", nil
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, `"PID"`) && strings.Contains(trimmed, "=") {
+			return "running", nil
+		}
 	}
 	return "stopped", nil
 }

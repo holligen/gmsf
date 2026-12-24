@@ -371,3 +371,95 @@ func TestRateLimiterReconfigure(t *testing.T) {
 		t.Fatal("expected 3rd immediate Allow to fail after burst lowered to 2")
 	}
 }
+
+func TestCircuitBreakerHalfOpenPanicRecoveryRetryMaxIntervalCapAndRateLimiterFIFORefund(t *testing.T) {
+	t.Parallel()
+
+	// 1. A panicking HalfOpen probe must NOT permanently wedge halfOpenInFlight;
+	// it must transition back to Open and allow a fresh probe after OpenTimeout.
+	now := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	cb, err := NewCircuitBreaker(BreakerConfig{
+		FailureThreshold: 1,
+		SuccessThreshold: 1,
+		OpenTimeout:      5 * time.Second,
+		MaxHalfOpen:      1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb.nowFn = func() time.Time { return now }
+
+	// Trip Closed -> Open via panic.
+	func() {
+		defer func() { _ = recover() }()
+		_ = cb.Execute(context.Background(), func(context.Context) error {
+			panic("closed crash")
+		})
+	}()
+	if cb.State() != StateOpen {
+		t.Fatalf("expected panic in Closed state to trip Open, got %v", cb.State())
+	}
+
+	// Advance to HalfOpen, then panic inside the single HalfOpen probe.
+	now = now.Add(6 * time.Second)
+	func() {
+		defer func() { _ = recover() }()
+		_ = cb.Execute(context.Background(), func(context.Context) error {
+			panic("half-open crash")
+		})
+	}()
+	if cb.State() != StateOpen {
+		t.Fatalf("expected HalfOpen panic to re-open breaker cleanly, got %v", cb.State())
+	}
+
+	// Advance past OpenTimeout again -> breaker must accept a new probe and close!
+	now = now.Add(6 * time.Second)
+	if err := cb.Execute(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("expected recovery probe after HalfOpen panic to succeed, got %v", err)
+	}
+	if cb.State() != StateClosed {
+		t.Fatalf("expected Closed after successful probe, got %v", cb.State())
+	}
+
+	// 2. RetryConfig with small MaxInterval and default InitialInterval=0 preserves MaxInterval,
+	// and backoffDelay with Jitter=1.0 never exceeds MaxInterval.
+	r, err := NewRetryer(RetryConfig{MaxInterval: 20 * time.Millisecond, Jitter: 1.0})
+	if err != nil {
+		t.Fatalf("NewRetryer: %v", err)
+	}
+	normCfg := r.Config()
+	if normCfg.MaxInterval != 20*time.Millisecond || normCfg.InitialInterval > 20*time.Millisecond {
+		t.Fatalf("expected MaxInterval=20ms preserved, got %+v", normCfg)
+	}
+	for attempt := 0; attempt < 10; attempt++ {
+		for i := 0; i < 50; i++ {
+			if d := backoffDelay(normCfg, attempt); d < 0 || d > normCfg.MaxInterval {
+				t.Fatalf("backoffDelay(%d) = %v exceeded MaxInterval %v", attempt, d, normCfg.MaxInterval)
+			}
+		}
+	}
+
+	// 3. RateLimiter cancelled Wait refunds reserved future token so subsequent Wait is not delayed by cancelled caller.
+	rl, err := NewRateLimiter(RateLimitConfig{RPS: 20, Burst: 1}) // 50ms per token
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rl.Allow() // empty initial token
+
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancelShort()
+	if err := rl.Wait(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+
+	// Next caller should wait only ~45ms (1 token), NOT ~95ms (2 tokens).
+	start := time.Now()
+	okCtx, cancelOK := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelOK()
+	if err := rl.Wait(okCtx); err != nil {
+		t.Fatalf("second Wait failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 85*time.Millisecond {
+		t.Fatalf("expected cancelled Wait token refund (~45ms wait), took %v", elapsed)
+	}
+}

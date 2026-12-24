@@ -32,8 +32,15 @@ func Run(ctx context.Context, cfg Config, fn func(runCtx context.Context, notify
 	return fn(sigCtx, notifier)
 }
 
+func unitName(name string) string {
+	if strings.HasSuffix(name, ".service") {
+		return name
+	}
+	return name + ".service"
+}
+
 func unitFilePath(name string) string {
-	return filepath.Join(systemdUnitDir, name+".service")
+	return filepath.Join(systemdUnitDir, unitName(name))
 }
 
 // Install writes a systemd unit file and enables the service via systemctl.
@@ -54,7 +61,7 @@ func Install(ctx context.Context, cfg Config) error {
 	if err := runSystemctl(ctx, "daemon-reload"); err != nil {
 		return err
 	}
-	return runSystemctl(ctx, "enable", "--", norm.Name+".service")
+	return runSystemctl(ctx, "enable", "--", unitName(norm.Name))
 }
 
 // Uninstall disables and removes the systemd unit file and reloads systemd.
@@ -64,9 +71,9 @@ func Uninstall(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	unitName := norm.Name + ".service"
-	_ = runSystemctl(ctx, "stop", "--", unitName)
-	_ = runSystemctl(ctx, "disable", "--", unitName)
+	uName := unitName(norm.Name)
+	_ = runSystemctl(ctx, "stop", "--", uName)
+	_ = runSystemctl(ctx, "disable", "--", uName)
 
 	path := unitFilePath(norm.Name)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -81,7 +88,7 @@ func Start(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return runSystemctl(ctx, "start", "--", norm.Name+".service")
+	return runSystemctl(ctx, "start", "--", unitName(norm.Name))
 }
 
 // Stop stops the systemd service.
@@ -90,7 +97,7 @@ func Stop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return runSystemctl(ctx, "stop", "--", norm.Name+".service")
+	return runSystemctl(ctx, "stop", "--", unitName(norm.Name))
 }
 
 // Status queries systemd for the current state of the service.
@@ -103,7 +110,7 @@ func Status(ctx context.Context, cfg Config) (string, error) {
 		return "not-installed", nil
 	}
 
-	cmd := exec.CommandContext(ctx, "systemctl", "is-active", "--", norm.Name+".service")
+	cmd := exec.CommandContext(ctx, "systemctl", "is-active", "--", unitName(norm.Name))
 	out, err := cmd.CombinedOutput()
 	state := strings.TrimSpace(string(out))
 	switch state {

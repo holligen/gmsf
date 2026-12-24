@@ -1,10 +1,13 @@
 package middleware
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"runtime/debug"
 	"time"
@@ -14,8 +17,6 @@ import (
 
 // DefaultRequestIDHeader is the default HTTP header inspected and written by RequestID.
 const DefaultRequestIDHeader = "X-Request-ID"
-
-const maxRequestIDLen = 128
 
 // Middleware wraps an http.Handler to add cross-cutting behavior.
 type Middleware func(http.Handler) http.Handler
@@ -30,20 +31,15 @@ func Chain(h http.Handler, mws ...Middleware) http.Handler {
 	return h
 }
 
-type requestIDCtxKey struct{}
-
-// RequestIDFromContext returns the request ID stored in ctx, or "" if absent.
+// RequestIDFromContext returns the correlation ID stored in ctx (across HTTP,
+// gRPC, or Kafka), or "" if absent.
 func RequestIDFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	id, _ := ctx.Value(requestIDCtxKey{}).(string)
-	return id
+	return logging.RequestIDFromContext(ctx)
 }
 
 // RequestID ensures every request has a validated correlation ID (reusing headerName
 // when it is 1..128 visible ASCII characters, or generating a random 128-bit hex ID),
-// sets it on the response header, stores it in context, and attaches it via logging.WithAttrs.
+// sets it on the response header, stores it in context, and attaches it via logging.WithRequestID.
 func RequestID(headerName string) Middleware {
 	if headerName == "" {
 		headerName = DefaultRequestIDHeader
@@ -51,27 +47,14 @@ func RequestID(headerName string) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			id := r.Header.Get(headerName)
-			if !isValidRequestID(id) {
+			if !logging.IsValidRequestID(id) {
 				id = generateID()
 			}
 			w.Header().Set(headerName, id)
-			ctx := context.WithValue(r.Context(), requestIDCtxKey{}, id)
-			ctx = logging.WithAttrs(ctx, slog.String("request_id", id))
+			ctx := logging.WithRequestID(r.Context(), id)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
-}
-
-func isValidRequestID(id string) bool {
-	if len(id) == 0 || len(id) > maxRequestIDLen {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if id[i] < 0x21 || id[i] > 0x7e {
-			return false
-		}
-	}
-	return true
 }
 
 func generateID() string {
@@ -117,7 +100,8 @@ func MaxBodyBytesFunc(fn func() int64) Middleware {
 
 // Recovery catches panics in downstream handlers (re-panicking http.ErrAbortHandler
 // to preserve stdlib stream-abort semantics), logs the panic and stack trace,
-// and writes a 500 Internal Server Error response if final headers have not been sent.
+// and writes a 500 Internal Server Error response if final headers have not been sent
+// and the connection has not been hijacked.
 func Recovery(logger *slog.Logger) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -139,7 +123,7 @@ func Recovery(logger *slog.Logger) Middleware {
 						"path", r.URL.Path,
 						"stack", string(debug.Stack()),
 					)
-					if !rw.wroteHeader {
+					if !rw.wroteHeader && !rw.hijacked {
 						http.Error(rw, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 					}
 				}
@@ -228,6 +212,7 @@ type statusWriter struct {
 	status      int
 	bytes       int
 	wroteHeader bool
+	hijacked    bool
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -250,6 +235,30 @@ func (w *statusWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	w.bytes += n
 	return n, err
+}
+
+// Flush implements http.Flusher, forwarding flushes to the underlying ResponseWriter.
+func (w *statusWriter) Flush() {
+	if !w.wroteHeader && !w.hijacked {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Hijack implements http.Hijacker, delegating connection takeover to the underlying ResponseWriter.
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("middleware: underlying ResponseWriter does not implement http.Hijacker")
+	}
+	conn, rw, err := hj.Hijack()
+	if err == nil {
+		w.hijacked = true
+	}
+	return conn, rw, err
 }
 
 // Unwrap supports http.ResponseController (Flusher, Hijacker, SetWriteDeadline, etc.).

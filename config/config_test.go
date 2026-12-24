@@ -543,3 +543,99 @@ func TestSectionBindRestartRequiredAndWarnImmutable(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+type cyclicNode struct {
+	Name string
+	Self *cyclicNode
+}
+
+func TestStrictDecodingMaxFileBytesSnapshotIsolationCyclicCloneAndPanicRecovery(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	// 1. WithStrictDecoding rejects unknown YAML and JSON fields + trailing documents.
+	unknownYAML := filepath.Join(dir, "unknown.yaml")
+	if err := os.WriteFile(unknownYAML, []byte("name: strict-svc\nport: 8080\ntypo_field: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(context.Background(), sampleConfig{}, WithFile(unknownYAML), WithDisableEnv(), WithStrictDecoding()); err == nil {
+		t.Fatal("expected WithStrictDecoding to reject unknown YAML field")
+	}
+
+	unknownJSON := filepath.Join(dir, "unknown.json")
+	if err := os.WriteFile(unknownJSON, []byte(`{"name":"strict-svc","port":8080,"unknown":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(context.Background(), sampleConfig{}, WithFile(unknownJSON), WithDisableEnv(), WithStrictDecoding()); err == nil {
+		t.Fatal("expected WithStrictDecoding to reject unknown JSON field")
+	}
+
+	trailingJSON := filepath.Join(dir, "trailing.json")
+	if err := os.WriteFile(trailingJSON, []byte(`{"name":"strict-svc","port":8080}{"extra":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(context.Background(), sampleConfig{}, WithFile(trailingJSON), WithDisableEnv(), WithStrictDecoding()); err == nil {
+		t.Fatal("expected WithStrictDecoding to reject trailing JSON document")
+	}
+
+	// 2. WithMaxFileBytes rejects oversized config files.
+	if _, err := Load(context.Background(), sampleConfig{}, WithFile(unknownYAML), WithDisableEnv(), WithMaxFileBytes(8)); err == nil {
+		t.Fatal("expected WithMaxFileBytes(8) to reject larger file")
+	}
+
+	// 3. Manager.Get() deep-clones reference fields so caller mutations never corrupt live snapshot.
+	validYAML := filepath.Join(dir, "valid.yaml")
+	if err := os.WriteFile(validYAML, []byte("valid: true\nouter:\n  inner:\n    host: clean.local\nlabels:\n  env: prod\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := Load(context.Background(), deepSampleConfig{Valid: true}, WithFile(validYAML), WithDisableEnv())
+	if err != nil {
+		t.Fatalf("Load valid: %v", err)
+	}
+	mutated := mgr.Get()
+	mutated.Labels["env"] = "hacked"
+	mutated.Outer.Inner.Host = "hacked.local"
+	fresh := mgr.Get()
+	if fresh.Labels["env"] != "prod" || fresh.Outer.Inner.Host != "clean.local" {
+		t.Fatalf("caller mutation of Get() leaked into shared snapshot: %+v %+v", fresh.Labels, fresh.Outer.Inner)
+	}
+
+	// 4. Cyclic pointer struct in deepClone does not stack-overflow.
+	node := &cyclicNode{Name: "cycle"}
+	node.Self = node
+	cloned := deepClone(node)
+	if cloned == node || cloned.Self != cloned || cloned.Name != "cycle" {
+		t.Fatalf("unexpected cyclic deepClone result: %+v", cloned)
+	}
+
+	// 5. Panicking OnChange callback does NOT permanently wedge notifyActive for future reloads.
+	var panicOnce atomic.Bool
+	panicOnce.Store(true)
+	var successCount atomic.Int32
+	mgr.OnChange(func(_, _ deepSampleConfig) {
+		if panicOnce.CompareAndSwap(true, false) {
+			panic("subscriber bug")
+		}
+		successCount.Add(1)
+	})
+
+	if err := os.WriteFile(validYAML, []byte("valid: true\nouter:\n  inner:\n    host: v2.local\nlabels:\n  env: stage\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_ = mgr.Reload(context.Background())
+	}()
+
+	// Subsequent reload must still notify OnChange subscribers cleanly!
+	if err := os.WriteFile(validYAML, []byte("valid: true\nouter:\n  inner:\n    host: v3.local\nlabels:\n  env: dev\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Reload(context.Background()); err != nil {
+		t.Fatalf("Reload after callback panic: %v", err)
+	}
+	if successCount.Load() != 1 {
+		t.Fatalf("expected OnChange notifications to recover after panic; successCount=%d", successCount.Load())
+	}
+}

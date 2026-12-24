@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -53,10 +52,7 @@ type SASLConfig struct {
 	Password  string `yaml:"password" json:"password" env:"PASSWORD"`
 }
 
-type (
-	headersCtxKey   struct{}
-	requestIDCtxKey struct{}
-)
+type headersCtxKey struct{}
 
 // WithHeaders returns a child context carrying Kafka headers that Producer.Publish
 // will automatically propagate onto outgoing records.
@@ -82,23 +78,16 @@ func HeadersFromContext(ctx context.Context) []Header {
 	return cp
 }
 
-// WithRequestID attaches a correlation ID to ctx for Kafka header propagation and slog logging.
+// WithRequestID attaches a validated correlation ID (1..128 visible ASCII chars)
+// to ctx for Kafka header propagation, cross-transport correlation, and slog logging.
 func WithRequestID(ctx context.Context, id string) context.Context {
-	if id == "" {
-		return ctx
-	}
-	ctx = context.WithValue(ctx, requestIDCtxKey{}, id)
-	ctx = logging.WithAttrs(ctx, slog.String("request_id", id))
-	return ctx
+	return logging.WithRequestID(ctx, id)
 }
 
-// RequestIDFromContext returns the Kafka correlation ID stored in ctx, or "" if absent.
+// RequestIDFromContext returns the correlation ID stored in ctx (across HTTP,
+// gRPC, or Kafka), or "" if absent.
 func RequestIDFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	id, _ := ctx.Value(requestIDCtxKey{}).(string)
-	return id
+	return logging.RequestIDFromContext(ctx)
 }
 
 func buildCommonKgoOpts(brokers []string, clientID string, tlsCfg TLSConfig, saslCfg SASLConfig) ([]kgo.Opt, error) {

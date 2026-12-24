@@ -221,3 +221,62 @@ func TestHTTPMiddlewareRoutePatternCardinalityProtection(t *testing.T) {
 		}
 	}
 }
+
+func TestPanicMetricsAndGRPCUnknownServiceCardinalityProtection(t *testing.T) {
+	t.Parallel()
+
+	m := NewMetrics(WithDisableGoCollector())
+	tracer := &fakeTracer{}
+
+	// 1. Unrecovered HTTP panic still records status="500" metric and span error before unwinding.
+	panickingHTTP := HTTPMiddleware(m, tracer, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, ok := w.(http.Flusher); !ok {
+			t.Error("expected observability statusRecorder to implement http.Flusher")
+		}
+		panic("unrecovered http boom")
+	}))
+	func() {
+		defer func() { _ = recover() }()
+		panickingHTTP.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/boom", nil))
+	}()
+
+	// 2. UnknownServiceHandler (srv == nil) normalizes arbitrary client method path to "/unknown".
+	streamInt := GRPCStreamInterceptor(m, tracer, nil)
+	_ = streamInt(nil, &fakeServerStream{ctx: context.Background()}, &grpc.StreamServerInfo{
+		FullMethod: "/attacker.RandomUUID12345/ExploitMethod999",
+	}, func(any, grpc.ServerStream) error {
+		return status.Error(codes.Unimplemented, "unknown")
+	})
+
+	// 3. Unrecovered Kafka panic records error metric and span error.
+	func() {
+		defer func() { _ = recover() }()
+		_ = InstrumentKafkaConsume(context.Background(), "events", nil, m, tracer, nil, func(context.Context) error {
+			panic("kafka boom")
+		})
+	}()
+
+	rr := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rr.Body.String()
+
+	if !strings.Contains(body, `gmsf_http_requests_total{method="GET",route="unmatched",status="500"} 1`) {
+		t.Fatalf("expected HTTP panic 500 metric in:\n%s", body)
+	}
+	if !strings.Contains(body, `gmsf_grpc_requests_total{code="Unimplemented",method="/unknown",rpc_type="stream"} 1`) {
+		t.Fatalf("expected normalized /unknown gRPC stream metric in:\n%s", body)
+	}
+	if strings.Contains(body, "RandomUUID12345") {
+		t.Fatalf("leaked high-cardinality unknown gRPC method in:\n%s", body)
+	}
+	if !strings.Contains(body, `gmsf_kafka_messages_consumed_total{status="error",topic="events"} 1`) {
+		t.Fatalf("expected Kafka panic error metric in:\n%s", body)
+	}
+}
+
+type fakeServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (f *fakeServerStream) Context() context.Context { return f.ctx }

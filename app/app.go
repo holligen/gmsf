@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -14,7 +15,10 @@ import (
 	"github.com/holligen/gmsf/osservice"
 )
 
-const defaultShutdownTimeout = 15 * time.Second
+const (
+	defaultShutdownTimeout     = 15 * time.Second
+	defaultShutdownStepTimeout = 2 * time.Second
+)
 
 // Component is implemented by every managed workload or background resource
 // (servers, consumers, schedulers, config watcher, etc.).
@@ -38,6 +42,69 @@ type HealthChecker interface {
 	CheckHealth(ctx context.Context) error
 }
 
+// StopTimeoutProvider may be implemented by a Component to override the App's
+// default per-step shutdown timeout floor for that component's Stop(ctx) call.
+// Returning <= 0 disables the per-step floor for this component so it is bounded
+// strictly by the remaining shared ShutdownTimeout.
+type StopTimeoutProvider interface {
+	StopTimeout() time.Duration
+}
+
+type stopTimeoutBase struct {
+	Component
+	timeout time.Duration
+}
+
+func (w stopTimeoutBase) StopTimeout() time.Duration { return w.timeout }
+
+type stopTimeoutWithErr struct {
+	stopTimeoutBase
+	re RuntimeErrorer
+}
+
+func (w stopTimeoutWithErr) Err() <-chan error { return w.re.Err() }
+
+type stopTimeoutWithHealth struct {
+	stopTimeoutBase
+	hc HealthChecker
+}
+
+func (w stopTimeoutWithHealth) CheckHealth(ctx context.Context) error { return w.hc.CheckHealth(ctx) }
+
+type stopTimeoutWithErrAndHealth struct {
+	stopTimeoutBase
+	re RuntimeErrorer
+	hc HealthChecker
+}
+
+func (w stopTimeoutWithErrAndHealth) Err() <-chan error { return w.re.Err() }
+func (w stopTimeoutWithErrAndHealth) CheckHealth(ctx context.Context) error {
+	return w.hc.CheckHealth(ctx)
+}
+
+// WithComponentStopTimeout wraps c so its Stop(ctx) call overrides the App's
+// default per-step shutdown timeout floor with timeout (<= 0 disables the floor
+// for this component). Optional RuntimeErrorer and HealthChecker interfaces on c
+// are preserved faithfully.
+func WithComponentStopTimeout(c Component, timeout time.Duration) Component {
+	if c == nil {
+		return nil
+	}
+	base := stopTimeoutBase{Component: c, timeout: timeout}
+	re, hasRE := c.(RuntimeErrorer)
+	hc, hasHC := c.(HealthChecker)
+	switch {
+	case hasRE && hasHC:
+		return stopTimeoutWithErrAndHealth{stopTimeoutBase: base, re: re, hc: hc}
+	case hasRE:
+		return stopTimeoutWithErr{stopTimeoutBase: base, re: re}
+	case hasHC:
+		return stopTimeoutWithHealth{stopTimeoutBase: base, hc: hc}
+	default:
+		return base
+	}
+}
+
 // StartupFunc runs inside App.Run only when the service is actually starting
 // (after -service CLI management commands such as install/status/stop have
 // already been dispatched). Use b to parse remaining CLI flags, load config,
@@ -51,15 +118,17 @@ type ShutdownFunc func(ctx context.Context) error
 // Builder allows a StartupFunc to configure the running App lifecycle dynamically
 // (e.g. after loading configuration inside App.Run).
 type Builder struct {
-	args              []string
-	logger            *slog.Logger
-	healthReg         *health.Registry
-	components        []Component
-	shutdownFns       []ShutdownFunc
-	startupTimeout    time.Duration
-	startupTimeoutSet bool
-	shutdownTimeout   time.Duration
-	drainDelay        time.Duration
+	args                   []string
+	logger                 *slog.Logger
+	healthReg              *health.Registry
+	components             []Component
+	shutdownFns            []ShutdownFunc
+	startupTimeout         time.Duration
+	startupTimeoutSet      bool
+	shutdownTimeout        time.Duration
+	shutdownStepTimeout    time.Duration
+	shutdownStepTimeoutSet bool
+	drainDelay             time.Duration
 }
 
 // Args returns the process CLI arguments with any -service flag already removed
@@ -111,6 +180,13 @@ func (b *Builder) SetShutdownTimeout(d time.Duration) {
 	}
 }
 
+// SetShutdownStepTimeout overrides the default per-step shutdown timeout floor
+// for this run (<= 0 disables the per-step floor).
+func (b *Builder) SetShutdownStepTimeout(d time.Duration) {
+	b.shutdownStepTimeout = d
+	b.shutdownStepTimeoutSet = true
+}
+
 // SetDrainDelay overrides the pre-shutdown readiness drain delay for this run.
 func (b *Builder) SetDrainDelay(d time.Duration) {
 	b.drainDelay = d
@@ -121,25 +197,29 @@ type Option func(*App)
 
 // App is the core microservice lifecycle kernel.
 type App struct {
-	name            string
-	displayName     string
-	description     string
-	serviceUser     string
-	logger          *slog.Logger
-	components      []Component
-	startupFns      []StartupFunc
-	shutdownFns     []ShutdownFunc
-	startupTimeout  time.Duration
-	shutdownTimeout time.Duration
-	drainDelay      time.Duration
-	host            Host
-	disableCLI      bool
-	cliArgs         []string
-	cliOutput       io.Writer
-	cliDispatch     func(ctx context.Context, cfg osservice.Config, action osservice.Action, out io.Writer) error
-	healthReg       *health.Registry
-	onReady         func()
-	onStopping      func()
+	name                   string
+	displayName            string
+	description            string
+	serviceUser            string
+	workingDir             string
+	watchdogInterval       time.Duration
+	logger                 *slog.Logger
+	components             []Component
+	startupFns             []StartupFunc
+	shutdownFns            []ShutdownFunc
+	startupTimeout         time.Duration
+	shutdownTimeout        time.Duration
+	shutdownStepTimeout    time.Duration
+	shutdownStepTimeoutSet bool
+	drainDelay             time.Duration
+	host                   Host
+	disableCLI             bool
+	cliArgs                []string
+	cliOutput              io.Writer
+	cliDispatch            func(ctx context.Context, cfg osservice.Config, action osservice.Action, out io.Writer) error
+	healthReg              *health.Registry
+	onReady                func()
+	onStopping             func()
 }
 
 // New constructs a new App with the provided functional options.
@@ -198,6 +278,21 @@ func WithServiceUser(user string) Option {
 	}
 }
 
+// WithWorkingDirectory sets the daemon working directory used by OS-service
+// installation (systemd/launchd) and Windows SCM runtime startup.
+func WithWorkingDirectory(dir string) Option {
+	return func(a *App) {
+		a.workingDir = dir
+	}
+}
+
+// WithWatchdogInterval overrides the systemd watchdog heartbeat interval on Linux.
+func WithWatchdogInterval(d time.Duration) Option {
+	return func(a *App) {
+		a.watchdogInterval = d
+	}
+}
+
 // WithLogger sets the structured logger used by the App kernel.
 func WithLogger(l *slog.Logger) Option {
 	return func(a *App) {
@@ -248,6 +343,17 @@ func WithStartupTimeout(d time.Duration) Option {
 func WithShutdownTimeout(d time.Duration) Option {
 	return func(a *App) {
 		a.shutdownTimeout = d
+	}
+}
+
+// WithShutdownStepTimeout sets the default per-step timeout floor guaranteed to
+// each component Stop(ctx) and OnShutdown hook when earlier steps exhaust the
+// shared ShutdownTimeout budget (defaults to min(2s, ShutdownTimeout); <= 0
+// disables the floor so ShutdownTimeout acts as a strict hard cap).
+func WithShutdownStepTimeout(d time.Duration) Option {
+	return func(a *App) {
+		a.shutdownStepTimeout = d
+		a.shutdownStepTimeoutSet = true
 	}
 }
 
@@ -345,11 +451,13 @@ func (a *App) Run(ctx context.Context) error {
 
 func (a *App) serviceConfig(args []string) osservice.Config {
 	return osservice.Config{
-		Name:        a.name,
-		DisplayName: a.displayName,
-		Description: a.description,
-		User:        a.serviceUser,
-		Arguments:   args,
+		Name:             a.name,
+		DisplayName:      a.displayName,
+		Description:      a.description,
+		WorkingDirectory: a.workingDir,
+		User:             a.serviceUser,
+		WatchdogInterval: a.watchdogInterval,
+		Arguments:        args,
 	}
 }
 
@@ -360,14 +468,16 @@ type runtimeFailure struct {
 
 func (a *App) runLifecycleWithArgs(runCtx context.Context, notify HostNotifier, args []string) error {
 	b := &Builder{
-		args:            args,
-		logger:          a.logger,
-		healthReg:       a.healthReg,
-		components:      append([]Component(nil), a.components...),
-		shutdownFns:     append([]ShutdownFunc(nil), a.shutdownFns...),
-		startupTimeout:  a.startupTimeout,
-		shutdownTimeout: a.shutdownTimeout,
-		drainDelay:      a.drainDelay,
+		args:                   args,
+		logger:                 a.logger,
+		healthReg:              a.healthReg,
+		components:             append([]Component(nil), a.components...),
+		shutdownFns:            append([]ShutdownFunc(nil), a.shutdownFns...),
+		startupTimeout:         a.startupTimeout,
+		shutdownTimeout:        a.shutdownTimeout,
+		shutdownStepTimeout:    a.shutdownStepTimeout,
+		shutdownStepTimeoutSet: a.shutdownStepTimeoutSet,
+		drainDelay:             a.drainDelay,
 	}
 
 	hookCtx := runCtx
@@ -378,14 +488,33 @@ func (a *App) runLifecycleWithArgs(runCtx context.Context, notify HostNotifier, 
 	}
 
 	for _, fn := range a.startupFns {
-		if err := fn(hookCtx, b); err != nil {
+		if err := safeCallStartup(hookCtx, b, fn); err != nil {
 			b.logger.Error("startup hook failed; running shutdown hooks", "service", a.name, "error", err)
 			startErr := fmt.Errorf("app: startup: %w", err)
+			stepFloor := resolveDefaultStepFloor(b.shutdownTimeout, b.shutdownStepTimeout, b.shutdownStepTimeoutSet)
 			stopCtx, cancelStop := newShutdownContext(b.shutdownTimeout)
 			defer cancelStop()
-			shutdownErr := a.runShutdownHooks(stopCtx, b.logger, b.shutdownFns)
+			shutdownErr := a.runShutdownHooks(stopCtx, stepFloor, b.logger, b.shutdownFns)
 			return errors.Join(startErr, shutdownErr)
 		}
+	}
+
+	stepFloor := resolveDefaultStepFloor(b.shutdownTimeout, b.shutdownStepTimeout, b.shutdownStepTimeoutSet)
+
+	// Fail fast on duplicate component names before starting workloads so logs
+	// and health.Registry checks cannot collide or silently overwrite each other.
+	seenNames := make(map[string]struct{}, len(b.components))
+	for _, c := range b.components {
+		name := c.Name()
+		if _, dup := seenNames[name]; dup {
+			dupErr := fmt.Errorf("app: duplicate component name %q (use WithName to disambiguate)", name)
+			b.logger.Error("duplicate component name; running shutdown hooks", "service", a.name, "component", name)
+			stopCtx, cancelStop := newShutdownContext(b.shutdownTimeout)
+			defer cancelStop()
+			shutdownErr := a.runShutdownHooks(stopCtx, stepFloor, b.logger, b.shutdownFns)
+			return errors.Join(dupErr, shutdownErr)
+		}
+		seenNames[name] = struct{}{}
 	}
 
 	// Apply Builder.SetStartupTimeout override (if called) or keep initial startup context.
@@ -401,21 +530,36 @@ func (a *App) runLifecycleWithArgs(runCtx context.Context, notify HostNotifier, 
 	}
 
 	started := make([]Component, 0, len(b.components))
+	var autoRegisteredHealth []string
+	unregisterAutoHealth := func() {
+		if b.healthReg == nil {
+			return
+		}
+		for _, name := range autoRegisteredHealth {
+			b.healthReg.RemoveChecker(name)
+		}
+	}
+
 	for _, c := range b.components {
 		b.logger.Info("starting component", "service", a.name, "component", c.Name())
-		if err := c.Start(compStartCtx); err != nil {
+		if err := safeComponentStart(compStartCtx, c); err != nil {
 			b.logger.Error("component failed to start; rolling back", "service", a.name, "component", c.Name(), "error", err)
 			startErr := fmt.Errorf("app: start component %q: %w", c.Name(), err)
+			if b.healthReg != nil {
+				b.healthReg.SetReady(false)
+			}
+			unregisterAutoHealth()
 			stopCtx, cancelStop := newShutdownContext(b.shutdownTimeout)
 			defer cancelStop()
-			rollbackErr := a.stopComponentsWith(stopCtx, b.logger, started)
-			shutdownErr := a.runShutdownHooks(stopCtx, b.logger, b.shutdownFns)
+			rollbackErr := a.stopComponentsWith(stopCtx, stepFloor, b.logger, started)
+			shutdownErr := a.runShutdownHooks(stopCtx, stepFloor, b.logger, b.shutdownFns)
 			return errors.Join(startErr, rollbackErr, shutdownErr)
 		}
 		started = append(started, c)
 		if b.healthReg != nil {
-			if hc, ok := c.(HealthChecker); ok {
+			if hc, ok := c.(HealthChecker); ok && !b.healthReg.HasReadinessCheck(c.Name()) {
 				b.healthReg.AddChecker(c.Name(), hc)
+				autoRegisteredHealth = append(autoRegisteredHealth, c.Name())
 			}
 		}
 	}
@@ -457,15 +601,52 @@ func (a *App) runLifecycleWithArgs(runCtx context.Context, notify HostNotifier, 
 	stopCtx, cancelStop := newShutdownContext(b.shutdownTimeout)
 	defer cancelStop()
 
-	stopErr := a.stopComponentsWith(stopCtx, b.logger, started)
+	stopErr := a.stopComponentsWith(stopCtx, stepFloor, b.logger, started)
+	unregisterAutoHealth()
 	if stopErr != nil {
 		b.logger.Error("service stopped with errors", "service", a.name, "error", stopErr)
 	} else {
 		b.logger.Info("service stopped cleanly", "service", a.name)
 	}
 
-	shutdownErr := a.runShutdownHooks(stopCtx, b.logger, b.shutdownFns)
+	shutdownErr := a.runShutdownHooks(stopCtx, stepFloor, b.logger, b.shutdownFns)
 	return errors.Join(rtErr, stopErr, shutdownErr)
+}
+
+func safeCallStartup(ctx context.Context, b *Builder, fn StartupFunc) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("startup hook panicked: %v\n%s", rec, debug.Stack())
+		}
+	}()
+	return fn(ctx, b)
+}
+
+func safeComponentStart(ctx context.Context, c Component) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("panic in Start: %v\n%s", rec, debug.Stack())
+		}
+	}()
+	return c.Start(ctx)
+}
+
+func safeComponentStop(ctx context.Context, c Component) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("panic in Stop: %v\n%s", rec, debug.Stack())
+		}
+	}()
+	return c.Stop(ctx)
+}
+
+func safeCallShutdown(ctx context.Context, fn ShutdownFunc) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("shutdown hook panicked: %v\n%s", rec, debug.Stack())
+		}
+	}()
+	return fn(ctx)
 }
 
 func (a *App) waitForShutdown(runCtx context.Context, started []Component) error {
@@ -517,7 +698,35 @@ func newShutdownContext(timeout time.Duration) (context.Context, context.CancelF
 	return context.WithTimeout(context.Background(), timeout)
 }
 
-func (a *App) stopComponentsWith(stopCtx context.Context, logger *slog.Logger, started []Component) error {
+func resolveDefaultStepFloor(shutdownTimeout, stepTimeout time.Duration, stepSet bool) time.Duration {
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultShutdownTimeout
+	}
+	if stepSet {
+		if stepTimeout <= 0 {
+			return 0
+		}
+		return stepTimeout
+	}
+	if shutdownTimeout < defaultShutdownStepTimeout {
+		return shutdownTimeout
+	}
+	return defaultShutdownStepTimeout
+}
+
+func stepShutdownContext(sharedCtx context.Context, floor time.Duration) (context.Context, context.CancelFunc) {
+	if floor <= 0 {
+		return sharedCtx, func() {}
+	}
+	if dl, ok := sharedCtx.Deadline(); ok && sharedCtx.Err() == nil {
+		if time.Until(dl) >= floor {
+			return sharedCtx, func() {}
+		}
+	}
+	return context.WithTimeout(context.Background(), floor)
+}
+
+func (a *App) stopComponentsWith(stopCtx context.Context, defaultFloor time.Duration, logger *slog.Logger, started []Component) error {
 	if len(started) == 0 {
 		return nil
 	}
@@ -525,8 +734,20 @@ func (a *App) stopComponentsWith(stopCtx context.Context, logger *slog.Logger, s
 	var errs []error
 	for i := len(started) - 1; i >= 0; i-- {
 		c := started[i]
+		floor := defaultFloor
+		if stp, ok := c.(StopTimeoutProvider); ok {
+			override := stp.StopTimeout()
+			if override <= 0 {
+				floor = 0
+			} else {
+				floor = override
+			}
+		}
+		stepCtx, cancelStep := stepShutdownContext(stopCtx, floor)
 		logger.Info("stopping component", "service", a.name, "component", c.Name())
-		if err := c.Stop(stopCtx); err != nil {
+		err := safeComponentStop(stepCtx, c)
+		cancelStep()
+		if err != nil {
 			logger.Error("component stop failed", "service", a.name, "component", c.Name(), "error", err)
 			errs = append(errs, fmt.Errorf("app: stop component %q: %w", c.Name(), err))
 		}
@@ -534,14 +755,17 @@ func (a *App) stopComponentsWith(stopCtx context.Context, logger *slog.Logger, s
 	return errors.Join(errs...)
 }
 
-func (a *App) runShutdownHooks(stopCtx context.Context, logger *slog.Logger, hooks []ShutdownFunc) error {
+func (a *App) runShutdownHooks(stopCtx context.Context, defaultFloor time.Duration, logger *slog.Logger, hooks []ShutdownFunc) error {
 	if len(hooks) == 0 {
 		return nil
 	}
 
 	var errs []error
 	for i := len(hooks) - 1; i >= 0; i-- {
-		if err := hooks[i](stopCtx); err != nil {
+		stepCtx, cancelStep := stepShutdownContext(stopCtx, defaultFloor)
+		err := safeCallShutdown(stepCtx, hooks[i])
+		cancelStep()
+		if err != nil {
 			logger.Error("shutdown hook failed", "service", a.name, "error", err)
 			errs = append(errs, fmt.Errorf("app: shutdown: %w", err))
 		}

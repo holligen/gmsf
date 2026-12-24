@@ -170,7 +170,7 @@ flowchart LR
 5. **Graceful Drain & Reverse Shutdown (`N → 1`):** On `SIGINT`/`SIGTERM` or OS service stop, readiness flips to `503` immediately, an optional `WithDrainDelay` lets load balancers stop routing new traffic, and components shut down in **reverse order** (`c` → `b` → `a`) within `WithShutdownTimeout`.
 
 > [!TIP]
-> **Order components from dependencies to consumers.** For example, register `gmsf.WithComponents(cfgMgr, kafkaProducer, kafkaConsumer, httpSrv)`. On shutdown, `httpSrv` and `kafkaConsumer` finish draining in-flight work *before* `kafkaProducer` flushes and closes.
+> **Order components from dependencies to consumers.** For example, register `gmsf.WithComponents(cfgMgr, kafkaProducer, kafkaConsumer, httpSrv)`. On shutdown, `httpSrv` and `kafkaConsumer` finish draining in-flight work *before* `kafkaProducer` flushes and closes. Even if an outer component stalls for the full `WithShutdownTimeout`, `gmsf` guarantees downstream components and `WithShutdown` hooks a minimum per-step flush floor (`gmsf.WithShutdownStepTimeout`, default `2s`)—and you can customize any individual component's floor with `gmsf.WithComponentStopTimeout(kafkaProducer, 5*time.Second)`.
 
 ---
 
@@ -223,6 +223,7 @@ cfgMgr, err := config.Load(
 	defaultCfg,
 	config.WithFile("config.yaml"),
 	config.WithEnvPrefix("ORDERS"), // e.g. ORDERS_HTTP_ADDR=":9000", ORDERS_LOG_LEVEL="debug"
+	config.WithStrictDecoding(),    // optional: fail fast on unknown/misspelled YAML or JSON keys
 	config.WithWatch(),             // watch file (handles editor atomic saves & K8s ConfigMap swaps)
 )
 ```
@@ -366,6 +367,9 @@ httpSrv, err := httptransport.New(
 healthReg.RegisterRoutes(httpSrv.Mux()) // GET /healthz (liveness) & GET /readyz (readiness)
 ```
 
+> [!TIP]
+> **Long-lived SSE or streaming routes:** Zero timeout fields inherit hardened defaults (`15s` read / `30s` write). To disable an individual connection-wide timeout for streaming endpoints while relying on `ReadHeaderTimeout` and per-route `middleware.Timeout`, set a negative duration (`httpCfg.WriteTimeout = httptransport.DisableTimeout` or `write_timeout: -1s` in YAML).
+
 ---
 
 ### 5. gRPC Server
@@ -405,6 +409,8 @@ consCfg.Brokers = []string{"localhost:9092"}
 consCfg.GroupID = "orders-processor"
 consCfg.Topics = []string{"orders.incoming"}
 consCfg.Concurrency = 8
+// Optional FailurePolicy (default FailureRetryPartition pauses/seeks & retries after RetryBackoff;
+// also supports FailureStopConsumer and FailureSkipAndCommit).
 
 consumer, err := kafkatransport.NewConsumer(
 	consCfg,
@@ -473,9 +479,12 @@ grpcSrv, err := grpctransport.New(
 	grpctransport.WithStreamInterceptors(observability.GRPCStreamInterceptor(metrics, tracer, prop)),
 )
 
-// Mount GET /metrics on your HTTP mux (or a dedicated internal admin server):
+// Mount GET /metrics on a dedicated internal admin server (recommended in production) or your HTTP mux:
 metrics.RegisterRoutes(httpSrv.Mux())
 ```
+
+> [!IMPORTANT]
+> **Production exposure:** Default HTTP (`":8080"`) and gRPC (`":9090"`) configs bind all interfaces for container compatibility. In production, serve `/metrics` on an internal-only admin listener (or behind auth/network policy) and disable gRPC server reflection (`enable_reflection: false`) on public-facing ports.
 
 ---
 

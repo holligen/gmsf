@@ -37,28 +37,46 @@ func Run(ctx context.Context, cfg Config, fn func(runCtx context.Context, notify
 
 	// Windows SCM starts services in C:\Windows\System32; switch to the configured
 	// WorkingDirectory (defaulting to the binary's directory) to match systemd/launchd.
-	if norm, err := cfg.Normalized(); err == nil && norm.WorkingDirectory != "" {
-		_ = os.Chdir(norm.WorkingDirectory)
+	norm, err := cfg.Normalized()
+	if err != nil {
+		return err
+	}
+	if norm.WorkingDirectory != "" {
+		if err := os.Chdir(norm.WorkingDirectory); err != nil {
+			return fmt.Errorf("osservice: chdir %q: %w", norm.WorkingDirectory, err)
+		}
 	}
 
 	h := &scmHandler{
 		parentCtx: ctx,
 		fn:        fn,
 	}
-	if err := svc.Run(cfg.Name, h); err != nil {
+	if err := svc.Run(norm.Name, h); err != nil {
 		return fmt.Errorf("osservice: windows svc.Run: %w", err)
 	}
 	return h.runErr
 }
 
+const scmPendingWaitHintMs = 30000
+
 type scmNotifier struct {
-	mu      sync.Mutex
-	changes chan<- svc.Status
-	state   svc.Status
+	mu         sync.Mutex
+	changes    chan<- svc.Status
+	state      svc.Status
+	checkPoint uint32
 }
 
 func (n *scmNotifier) set(st svc.Status) {
 	n.mu.Lock()
+	if st.State == svc.StartPending || st.State == svc.StopPending {
+		n.checkPoint++
+		st.CheckPoint = n.checkPoint
+		if st.WaitHint == 0 {
+			st.WaitHint = scmPendingWaitHintMs
+		}
+	} else {
+		n.checkPoint = 0
+	}
 	n.state = st
 	n.changes <- st
 	n.mu.Unlock()
@@ -108,7 +126,7 @@ func (h *scmHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 		case err := <-doneCh:
 			h.runErr = err
 			if err != nil {
-				return false, 1
+				return true, 1
 			}
 			return false, 0
 

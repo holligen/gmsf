@@ -503,3 +503,75 @@ func TestRotatingWriterRestrictedPermissionsAndGzStemCleanup(t *testing.T) {
 		t.Fatalf("expected 2 files (active + 1 backup), got %d: %v", len(entries), names)
 	}
 }
+
+func TestRotatingWriterSameTimestampCollisionAndOverflowClamp(t *testing.T) {
+	t.Parallel()
+
+	if got := computeMaxBytes(RotationConfig{Enabled: true, MaxSizeMB: 1 << 50}); got <= 0 {
+		t.Fatalf("expected positive clamped maxBytes on huge MaxSizeMB, got %d", got)
+	}
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "collision.log")
+	w, err := newRotatingWriter(logPath, RotationConfig{
+		Enabled:    true,
+		MaxSizeMB:  1,
+		MaxBackups: 2,
+		Compress:   false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.maxBytes = 20
+	frozen := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	w.now = func() time.Time { return frozen }
+
+	// Four writes > 20 bytes force 3 rotations at the exact same timestamp;
+	// sequence suffixes must prevent overwriting and MaxBackups=2 must prune oldest.
+	for i := 0; i < 4; i++ {
+		if _, err := w.Write([]byte("line-payload-0123456789\n")); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Active collision.log + MaxBackups=2 unique backups = 3 files.
+	if len(entries) != 3 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("expected 3 files (active + 2 collision-sequenced backups), got %d: %v", len(entries), names)
+	}
+}
+
+func TestSharedRequestIDValidationAndDeduplication(t *testing.T) {
+	t.Parallel()
+
+	ctx := WithRequestID(context.Background(), "bad\nid")
+	if got := RequestIDFromContext(ctx); got != "" {
+		t.Fatalf("expected invalid request ID to be rejected, got %q", got)
+	}
+
+	ctx = WithRequestID(ctx, "req-first")
+	ctx = WithRequestID(ctx, "req-second")
+	if got := RequestIDFromContext(ctx); got != "req-second" {
+		t.Fatalf("RequestIDFromContext = %q, want req-second", got)
+	}
+	attrs := AttrsFromContext(ctx)
+	count := 0
+	for _, a := range attrs {
+		if a.Key == "request_id" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected deduplicated request_id attr count=1, got %d (%v)", count, attrs)
+	}
+}
