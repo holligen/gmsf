@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -37,10 +38,33 @@ type noopNotifier struct{}
 func (noopNotifier) Ready()    {}
 func (noopNotifier) Stopping() {}
 
+// notifySignalContext listens for SIGINT/SIGTERM and releases signal interception
+// as soon as the first signal (or parent cancellation) arrives, so a second
+// SIGINT/SIGTERM immediately restores default OS process termination.
+func notifySignalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			close(done)
+			stop()
+		})
+	}
+	go func() {
+		select {
+		case <-sigCtx.Done():
+			stop()
+		case <-done:
+		}
+	}()
+	return sigCtx, cleanup
+}
+
 // RunConsole executes fn directly in the foreground console using SIGINT/SIGTERM
 // signal handling, bypassing OS service manager integration (SCM/systemd/launchd).
 func RunConsole(ctx context.Context, fn func(runCtx context.Context, notify Notifier) error) error {
-	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := notifySignalContext(ctx)
 	defer stop()
 	return fn(sigCtx, noopNotifier{})
 }
@@ -66,6 +90,9 @@ type Config struct {
 	User string
 	// WatchdogInterval optionally overrides the watchdog heartbeat interval on Linux.
 	WatchdogInterval time.Duration
+	// WaitHint optionally hints the Windows SCM StartPending/StopPending wait
+	// duration (defaults to 30s when <= 0).
+	WaitHint time.Duration
 }
 
 // Normalized returns a validated copy of Config with resolved Executable,

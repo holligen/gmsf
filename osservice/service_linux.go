@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 const systemdUnitDir = "/etc/systemd/system"
@@ -24,7 +22,7 @@ func IsInteractive() bool {
 
 // Run executes fn under a SIGINT/SIGTERM signal context with systemd sd_notify integration.
 func Run(ctx context.Context, cfg Config, fn func(runCtx context.Context, notify Notifier) error) error {
-	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := notifySignalContext(ctx)
 	defer stop()
 
 	notifier := newSystemdNotifier(cfg.WatchdogInterval)

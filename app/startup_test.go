@@ -382,3 +382,222 @@ func TestShutdownPerStepFloorPerComponentOverrideDuplicateNamesAndRollbackHealth
 		t.Fatal("expected rolled-back component 'db' health check to be removed from health.Registry")
 	}
 }
+
+type hungComponent struct {
+	name      string
+	hangStart chan struct{}
+	hangStop  chan struct{}
+}
+
+func (h *hungComponent) Name() string { return h.name }
+func (h *hungComponent) Start(context.Context) error {
+	if h.hangStart != nil {
+		<-h.hangStart
+	}
+	return nil
+}
+func (h *hungComponent) Stop(context.Context) error {
+	if h.hangStop != nil {
+		<-h.hangStop
+	}
+	return nil
+}
+
+func TestHungStartStopAndShutdownHookEnforceDeadlines(t *testing.T) {
+	t.Parallel()
+
+	unblockStart := make(chan struct{})
+	t.Cleanup(func() { close(unblockStart) })
+
+	// 1. Hung Start ignores ctx -> bounded by StartupTimeout.
+	startBegin := time.Now()
+	a1 := New(
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(immediateCancelHost{}),
+		WithDisableCLI(),
+		WithStartupTimeout(40*time.Millisecond),
+		WithComponents(&hungComponent{name: "hung-start", hangStart: unblockStart}),
+	)
+	if err := a1.Run(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for hung Start, got %v", err)
+	}
+	if time.Since(startBegin) > time.Second {
+		t.Fatalf("hung Start was not bounded by StartupTimeout")
+	}
+
+	// 2. Hung Stop and hung ShutdownHook ignore ctx -> bounded by ShutdownTimeout/StepTimeout.
+	unblockStop := make(chan struct{})
+	unblockHook := make(chan struct{})
+	t.Cleanup(func() {
+		close(unblockStop)
+		close(unblockHook)
+	})
+
+	stopBegin := time.Now()
+	a2 := New(
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(immediateCancelHost{}),
+		WithDisableCLI(),
+		WithShutdownTimeout(40*time.Millisecond),
+		WithShutdownStepTimeout(40*time.Millisecond),
+		WithComponents(&hungComponent{name: "hung-stop", hangStop: unblockStop}),
+		WithShutdown(func(context.Context) error {
+			<-unblockHook
+			return nil
+		}),
+	)
+	if err := a2.Run(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for hung Stop/Hook, got %v", err)
+	}
+	if time.Since(stopBegin) > time.Second {
+		t.Fatalf("hung Stop/Hook was not bounded by ShutdownTimeout")
+	}
+}
+
+func TestOnReadyAndOnStoppingPanicRecovery(t *testing.T) {
+	t.Parallel()
+
+	// 1. Panicking onReady recovers, stops started components, and returns an error.
+	var mu1 sync.Mutex
+	var ev1 []string
+	c1 := &startupSpyComponent{name: "c1", mu: &mu1, events: &ev1}
+	a1 := New(
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(immediateCancelHost{}),
+		WithDisableCLI(),
+		WithComponents(c1),
+		WithOnReady(func() { panic("boom in onReady") }),
+	)
+	err := a1.Run(context.Background())
+	if err == nil {
+		t.Fatal("expected error when onReady panics")
+	}
+	if !slices.Equal(ev1, []string{"start:c1", "stop:c1"}) {
+		t.Fatalf("expected c1 to be stopped after onReady panic, got %v", ev1)
+	}
+
+	// 2. Panicking onStopping recovers and still stops components and runs shutdown hooks.
+	var mu2 sync.Mutex
+	var ev2 []string
+	c2 := &startupSpyComponent{name: "c2", mu: &mu2, events: &ev2}
+	a2 := New(
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(immediateCancelHost{}),
+		WithDisableCLI(),
+		WithComponents(c2),
+		WithOnStopping(func() { panic("boom in onStopping") }),
+		WithShutdown(func(context.Context) error {
+			mu2.Lock()
+			ev2 = append(ev2, "shutdown:hook")
+			mu2.Unlock()
+			return nil
+		}),
+	)
+	err = a2.Run(context.Background())
+	if err == nil {
+		t.Fatal("expected error when onStopping panics")
+	}
+	if !slices.Equal(ev2, []string{"start:c2", "stop:c2", "shutdown:hook"}) {
+		t.Fatalf("expected full teardown after onStopping panic, got %v", ev2)
+	}
+}
+
+type cancelDuringStartComponent struct {
+	name    string
+	cancel  context.CancelFunc
+	stopped bool
+}
+
+func (c *cancelDuringStartComponent) Name() string { return c.name }
+func (c *cancelDuringStartComponent) Start(context.Context) error {
+	c.cancel()
+	return nil
+}
+func (c *cancelDuringStartComponent) Stop(context.Context) error {
+	c.stopped = true
+	return nil
+}
+
+type trackingHost struct {
+	readyCalled    bool
+	stoppingCalled bool
+}
+
+type trackingNotifier struct {
+	host *trackingHost
+}
+
+func (n trackingNotifier) Ready()    { n.host.readyCalled = true }
+func (n trackingNotifier) Stopping() { n.host.stoppingCalled = true }
+
+func (h *trackingHost) Run(ctx context.Context, run func(runCtx context.Context, notify HostNotifier) error) error {
+	return run(ctx, trackingNotifier{host: h})
+}
+
+func TestSignalDuringStartupSkipsReadyTransition(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	comp := &cancelDuringStartComponent{name: "early-cancel", cancel: cancel}
+	host := &trackingHost{}
+	reg := health.New()
+	onReadyCalled := false
+
+	a := New(
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(host),
+		WithDisableCLI(),
+		WithHealth(reg),
+		WithComponents(comp),
+		WithOnReady(func() { onReadyCalled = true }),
+	)
+
+	if err := a.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if host.readyCalled || onReadyCalled || reg.IsReady() {
+		t.Fatalf("expected Ready transition skipped on mid-startup cancel (host=%v onReady=%v reg=%v)",
+			host.readyCalled, onReadyCalled, reg.IsReady())
+	}
+	if !host.stoppingCalled || !comp.stopped {
+		t.Fatalf("expected graceful shutdown after mid-startup cancel (stopping=%v comp.stopped=%v)",
+			host.stoppingCalled, comp.stopped)
+	}
+}
+
+func TestDrainDelayWaitsBeforeStoppingComponents(t *testing.T) {
+	t.Parallel()
+
+	var stopAt time.Time
+	var stoppingAt time.Time
+	comp := &startupSpyComponent{name: "svc", mu: new(sync.Mutex), events: new([]string)}
+	reg := health.New()
+
+	a := New(
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(immediateCancelHost{}),
+		WithDisableCLI(),
+		WithHealth(reg),
+		WithDrainDelay(50*time.Millisecond),
+		WithOnStopping(func() {
+			stoppingAt = time.Now()
+			if reg.IsReady() {
+				t.Errorf("expected health readiness false before OnStopping / DrainDelay")
+			}
+		}),
+		WithComponents(comp),
+		WithShutdown(func(context.Context) error {
+			stopAt = time.Now()
+			return nil
+		}),
+	)
+
+	if err := a.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if elapsed := stopAt.Sub(stoppingAt); elapsed < 40*time.Millisecond {
+		t.Fatalf("expected DrainDelay >= 40ms before shutdown, got %v", elapsed)
+	}
+}

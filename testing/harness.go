@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holligen/gmsf/app"
 )
@@ -92,7 +93,7 @@ func StartApp(tb testing.TB, opts ...app.Option) *Harness {
 	h.tb = tb
 
 	tb.Cleanup(func() {
-		err := h.StopErr()
+		err := h.stopInternal(false)
 		h.errMu.Lock()
 		inspected := h.errInspected
 		h.errMu.Unlock()
@@ -107,6 +108,8 @@ func StartApp(tb testing.TB, opts ...app.Option) *Harness {
 // Ready or fails during startup (including reverse-order startup rollback).
 // Unlike StartApp, TryStartApp returns startup errors directly so tests can
 // assert fail-fast configuration or component startup rollback behavior.
+// TryStartApp does not register tb.Cleanup; callers that receive a non-nil
+// Harness must call h.StopErr() (or h.Stop()) to shut down the app cleanly.
 func TryStartApp(ctx context.Context, opts ...app.Option) (*Harness, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -150,7 +153,12 @@ func TryStartApp(ctx context.Context, opts ...app.Option) (*Harness, error) {
 		return nil, err
 	case <-ctx.Done():
 		cancel()
-		<-h.doneCh
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-h.doneCh:
+			timer.Stop()
+		case <-timer.C:
+		}
 		return nil, ctx.Err()
 	}
 }
@@ -181,7 +189,7 @@ func (h *Harness) Stop() {
 	if h.tb != nil {
 		h.tb.Helper()
 	}
-	err := h.stopInternal(false)
+	err := h.stopInternal(h.tb != nil)
 	if err != nil && h.tb != nil {
 		h.tb.Fatalf("gmsftest.Harness.Stop: %v", err)
 	}

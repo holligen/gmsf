@@ -114,3 +114,37 @@ func TestAppCLIRunRunsInConsole(t *testing.T) {
 		t.Fatal("expected components to start in console mode for -service=run")
 	}
 }
+
+type customCLIHost struct {
+	called bool
+}
+
+func (h *customCLIHost) Run(ctx context.Context, run func(runCtx context.Context, notify HostNotifier) error) error {
+	h.called = true
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	return run(runCtx, cancelOnReadyNotifier{cancel: cancel})
+}
+
+func TestAppCLIRunRespectsExplicitWithHost(t *testing.T) {
+	spy := &spyComponent{}
+	host := &customCLIHost{}
+
+	a := New(
+		WithName("custom-host-cli"),
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithHost(host),
+		WithComponents(spy),
+	)
+	a.cliArgs = []string{"-service=run"}
+
+	if err := a.Run(context.Background()); err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	if !host.called {
+		t.Fatal("expected -service=run to respect explicitly configured WithHost")
+	}
+	if !spy.started {
+		t.Fatal("expected component to start")
+	}
+}

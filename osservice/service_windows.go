@@ -6,8 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
-	"os/signal"
 	"sync"
 	"syscall"
 	"time"
@@ -30,7 +30,7 @@ func IsInteractive() bool {
 // when started by the Service Control Manager.
 func Run(ctx context.Context, cfg Config, fn func(runCtx context.Context, notify Notifier) error) error {
 	if IsInteractive() {
-		sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		sigCtx, stop := notifySignalContext(ctx)
 		defer stop()
 		return fn(sigCtx, noopNotifier{})
 	}
@@ -48,8 +48,9 @@ func Run(ctx context.Context, cfg Config, fn func(runCtx context.Context, notify
 	}
 
 	h := &scmHandler{
-		parentCtx: ctx,
-		fn:        fn,
+		parentCtx:  ctx,
+		fn:         fn,
+		waitHintMs: resolveWaitHintMs(cfg.WaitHint),
 	}
 	if err := svc.Run(norm.Name, h); err != nil {
 		return fmt.Errorf("osservice: windows svc.Run: %w", err)
@@ -59,11 +60,26 @@ func Run(ctx context.Context, cfg Config, fn func(runCtx context.Context, notify
 
 const scmPendingWaitHintMs = 30000
 
+func resolveWaitHintMs(d time.Duration) uint32 {
+	if d <= 0 {
+		return scmPendingWaitHintMs
+	}
+	ms := d.Milliseconds()
+	if ms < 1000 {
+		return 1000
+	}
+	if ms > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(ms)
+}
+
 type scmNotifier struct {
 	mu         sync.Mutex
 	changes    chan<- svc.Status
 	state      svc.Status
 	checkPoint uint32
+	waitHintMs uint32
 }
 
 func (n *scmNotifier) set(st svc.Status) {
@@ -72,7 +88,11 @@ func (n *scmNotifier) set(st svc.Status) {
 		n.checkPoint++
 		st.CheckPoint = n.checkPoint
 		if st.WaitHint == 0 {
-			st.WaitHint = scmPendingWaitHintMs
+			if n.waitHintMs > 0 {
+				st.WaitHint = n.waitHintMs
+			} else {
+				st.WaitHint = scmPendingWaitHintMs
+			}
 		}
 	} else {
 		n.checkPoint = 0
@@ -100,15 +120,17 @@ func (n *scmNotifier) Stopping() {
 }
 
 type scmHandler struct {
-	parentCtx context.Context
-	fn        func(runCtx context.Context, notify Notifier) error
-	runErr    error
+	parentCtx  context.Context
+	fn         func(runCtx context.Context, notify Notifier) error
+	runErr     error
+	waitHintMs uint32
 }
 
 func (h *scmHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	notifier := &scmNotifier{
-		changes: changes,
-		state:   svc.Status{State: svc.StartPending},
+		changes:    changes,
+		state:      svc.Status{State: svc.StartPending},
+		waitHintMs: h.waitHintMs,
 	}
 	notifier.set(svc.Status{State: svc.StartPending})
 

@@ -152,3 +152,72 @@ func TestPanicRecoveryNonCooperativeTimeoutAndSingleflight(t *testing.T) {
 		t.Fatalf("expected singleflight to coalesce concurrent probes into 1 execution, got %d", got)
 	}
 }
+
+func TestHungHealthCheckDoesNotLeakGoroutinesAcrossProbes(t *testing.T) {
+	t.Parallel()
+
+	unblock := make(chan struct{})
+	var executions atomic.Int32
+
+	reg := New(WithCheckTimeout(25 * time.Millisecond))
+	reg.SetReady(true)
+	reg.AddReadinessCheck("hung", func(context.Context) error {
+		executions.Add(1)
+		<-unblock
+		return nil
+	})
+
+	// Run multiple sequential probes after checkTimeout; the hung check must not
+	// be re-invoked while its previous invocation is still in flight.
+	for i := 0; i < 5; i++ {
+		rep, ok := reg.CheckReadiness(context.Background())
+		if ok {
+			t.Fatalf("probe %d: expected unhealthy report, got ok: %+v", i, rep)
+		}
+		if rep.Checks["hung"] == "" || rep.Checks["hung"] == "ok" {
+			t.Fatalf("probe %d: expected timeout status, got %+v", i, rep)
+		}
+	}
+
+	if got := executions.Load(); got != 1 {
+		t.Fatalf("expected hung check to execute once across 5 probes, got %d", got)
+	}
+
+	// Once unblocked, subsequent probes should execute normally again and succeed.
+	close(unblock)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := reg.CheckReadiness(context.Background()); ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected health check to recover once unblocked")
+}
+
+func TestWithOmitChecksHidesCheckNamesOverHTTP(t *testing.T) {
+	t.Parallel()
+
+	reg := New(WithOmitChecks(true))
+	reg.SetReady(true)
+	reg.AddReadinessCheck("postgres-orders", func(context.Context) error {
+		return errors.New("connection refused")
+	})
+
+	w := httptest.NewRecorder()
+	reg.ReadinessHandler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", w.Code)
+	}
+
+	var rep Report
+	if err := json.Unmarshal(w.Body.Bytes(), &rep); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	if rep.Status != "unavailable" || len(rep.Checks) != 0 {
+		t.Fatalf("expected omitted checks map, got %+v", rep)
+	}
+	if strings.Contains(w.Body.String(), "postgres-orders") {
+		t.Fatalf("expected check name hidden from HTTP body, got %s", w.Body.String())
+	}
+}

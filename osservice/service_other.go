@@ -5,9 +5,6 @@ package osservice
 import (
 	"context"
 	"errors"
-	"os"
-	"os/signal"
-	"syscall"
 )
 
 var errUnsupportedOS = errors.New("osservice: service management is not supported on this OS")
@@ -19,7 +16,7 @@ func IsInteractive() bool {
 
 // Run executes fn under a SIGINT/SIGTERM signal context.
 func Run(ctx context.Context, cfg Config, fn func(runCtx context.Context, notify Notifier) error) error {
-	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := notifySignalContext(ctx)
 	defer stop()
 	return fn(sigCtx, noopNotifier{})
 }

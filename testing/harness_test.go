@@ -251,3 +251,64 @@ func TestFreeAddrAndPort(t *testing.T) {
 		t.Fatalf("FreePort = %d, want valid ephemeral port", port)
 	}
 }
+
+type cleanupCaptureTB struct {
+	testing.TB
+	mu       sync.Mutex
+	cleanups []func()
+	errors   []string
+}
+
+func (c *cleanupCaptureTB) Cleanup(fn func()) {
+	c.mu.Lock()
+	c.cleanups = append(c.cleanups, fn)
+	c.mu.Unlock()
+}
+
+func (c *cleanupCaptureTB) Errorf(format string, args ...any) {
+	c.mu.Lock()
+	c.errors = append(c.errors, format)
+	c.mu.Unlock()
+}
+
+func (c *cleanupCaptureTB) runCleanups() {
+	for i := len(c.cleanups) - 1; i >= 0; i-- {
+		c.cleanups[i]()
+	}
+}
+
+func TestStartAppCleanupReportsUninspectedStopError(t *testing.T) {
+	t.Parallel()
+
+	stopBoom := errors.New("flush failed")
+	comp := gmsftest.NewFakeComponent("flusher",
+		gmsftest.WithOnStop(func(context.Context) error {
+			return stopBoom
+		}),
+	)
+
+	fakeTB := &cleanupCaptureTB{TB: t}
+	_ = gmsftest.StartApp(fakeTB, gmsf.WithComponents(comp))
+
+	// Run registered cleanups without calling Stop/StopErr/WaitDone.
+	fakeTB.runCleanups()
+
+	if len(fakeTB.errors) != 1 {
+		t.Fatalf("expected 1 cleanup Errorf for uninspected stop error, got %d (%v)", len(fakeTB.errors), fakeTB.errors)
+	}
+}
+
+func TestFakeComponentReuseDrainsStaleRuntimeError(t *testing.T) {
+	t.Parallel()
+
+	comp := gmsftest.NewFakeComponent("reusable")
+	comp.FailRuntime(errors.New("stale error from prior run"))
+
+	h := gmsftest.StartApp(t, gmsf.WithComponents(comp))
+	select {
+	case <-h.Done():
+		t.Fatal("app exited immediately due to stale buffered runtime error")
+	case <-time.After(30 * time.Millisecond):
+	}
+	h.Stop()
+}

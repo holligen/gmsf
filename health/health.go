@@ -48,6 +48,21 @@ func WithExposeDetails(expose bool) Option {
 	}
 }
 
+// WithOmitChecks controls whether HTTP /healthz and /readyz responses omit the
+// "checks" map entirely, returning only {"status":"ok"} or {"status":"unavailable"}.
+// Useful when probe endpoints are exposed broadly and internal check/component
+// names should not be disclosed. Defaults to false.
+func WithOmitChecks(omit bool) Option {
+	return func(r *Registry) {
+		r.omitChecks = omit
+	}
+}
+
+type registeredCheck struct {
+	fn       CheckFunc
+	inFlight atomic.Bool
+}
+
 type probeCall struct {
 	done   chan struct{}
 	report Report
@@ -61,10 +76,11 @@ type Registry struct {
 	ready         atomic.Bool
 	checkTimeout  time.Duration
 	exposeDetails bool
+	omitChecks    bool
 
 	mu              sync.RWMutex
-	livenessChecks  map[string]CheckFunc
-	readinessChecks map[string]CheckFunc
+	livenessChecks  map[string]*registeredCheck
+	readinessChecks map[string]*registeredCheck
 
 	flightMu       sync.Mutex
 	livenessFlight *probeCall
@@ -75,8 +91,8 @@ type Registry struct {
 func New(opts ...Option) *Registry {
 	r := &Registry{
 		checkTimeout:    defaultCheckTimeout,
-		livenessChecks:  make(map[string]CheckFunc),
-		readinessChecks: make(map[string]CheckFunc),
+		livenessChecks:  make(map[string]*registeredCheck),
+		readinessChecks: make(map[string]*registeredCheck),
 	}
 	r.live.Store(true)
 	r.ready.Store(false)
@@ -114,7 +130,7 @@ func (r *Registry) AddLivenessCheck(name string, fn CheckFunc) {
 		return
 	}
 	r.mu.Lock()
-	r.livenessChecks[name] = fn
+	r.livenessChecks[name] = &registeredCheck{fn: fn}
 	r.mu.Unlock()
 }
 
@@ -124,7 +140,7 @@ func (r *Registry) AddReadinessCheck(name string, fn CheckFunc) {
 		return
 	}
 	r.mu.Lock()
-	r.readinessChecks[name] = fn
+	r.readinessChecks[name] = &registeredCheck{fn: fn}
 	r.mu.Unlock()
 }
 
@@ -209,13 +225,13 @@ func (r *Registry) runChecks(ctx context.Context, readiness bool) (Report, bool)
 	}
 
 	r.mu.RLock()
-	var src map[string]CheckFunc
+	var src map[string]*registeredCheck
 	if readiness {
 		src = r.readinessChecks
 	} else {
 		src = r.livenessChecks
 	}
-	checks := make(map[string]CheckFunc, len(src))
+	checks := make(map[string]*registeredCheck, len(src))
 	for k, v := range src {
 		checks[k] = v
 	}
@@ -275,7 +291,7 @@ func (r *Registry) runChecks(ctx context.Context, readiness bool) (Report, bool)
 	}
 }
 
-func (r *Registry) executeProbeChecks(checks map[string]CheckFunc) (Report, bool) {
+func (r *Registry) executeProbeChecks(checks map[string]*registeredCheck) (Report, bool) {
 	checkCtx, cancel := context.WithTimeout(context.Background(), r.checkTimeout)
 	defer cancel()
 
@@ -288,10 +304,22 @@ func (r *Registry) executeProbeChecks(checks map[string]CheckFunc) (Report, bool
 		allEnded = make(chan struct{})
 	)
 
-	for name, fn := range checks {
+	for name, entry := range checks {
+		if !entry.inFlight.CompareAndSwap(false, true) {
+			// A prior invocation of this check is still wedged; report timeout
+			// without spawning another goroutine.
+			resMu.Lock()
+			ok = false
+			results[name] = context.DeadlineExceeded.Error()
+			resMu.Unlock()
+			continue
+		}
 		wg.Add(1)
-		go func(n string, f CheckFunc) {
-			defer wg.Done()
+		go func(n string, rc *registeredCheck) {
+			defer func() {
+				rc.inFlight.Store(false)
+				wg.Done()
+			}()
 			var err error
 			func() {
 				defer func() {
@@ -299,7 +327,7 @@ func (r *Registry) executeProbeChecks(checks map[string]CheckFunc) (Report, bool
 						err = fmt.Errorf("health check panicked: %v", rec)
 					}
 				}()
-				err = f(checkCtx)
+				err = rc.fn(checkCtx)
 			}()
 
 			resMu.Lock()
@@ -312,7 +340,7 @@ func (r *Registry) executeProbeChecks(checks map[string]CheckFunc) (Report, bool
 				}
 			}
 			resMu.Unlock()
-		}(name, fn)
+		}(name, entry)
 	}
 
 	go func() {
@@ -381,7 +409,9 @@ func redactReport(rep Report) Report {
 func (r *Registry) LivenessHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		report, ok := r.CheckLiveness(req.Context())
-		if !r.exposeDetails {
+		if r.omitChecks {
+			report = Report{Status: report.Status}
+		} else if !r.exposeDetails {
 			report = redactReport(report)
 		}
 		writeReport(w, report, ok)
@@ -392,7 +422,9 @@ func (r *Registry) LivenessHandler() http.Handler {
 func (r *Registry) ReadinessHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		report, ok := r.CheckReadiness(req.Context())
-		if !r.exposeDetails {
+		if r.omitChecks {
+			report = Report{Status: report.Status}
+		} else if !r.exposeDetails {
 			report = redactReport(report)
 		}
 		writeReport(w, report, ok)

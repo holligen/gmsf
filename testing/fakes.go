@@ -77,12 +77,22 @@ func (c *FakeComponent) Name() string {
 	return c.name
 }
 
-// Start increments StartCount and executes any configured OnStart hook.
+// Start increments StartCount, drains any stale buffered runtime error from a
+// prior run, and executes any configured OnStart hook.
 func (c *FakeComponent) Start(ctx context.Context) error {
 	c.mu.Lock()
 	c.startCount++
 	fn := c.onStart
 	c.mu.Unlock()
+
+drain:
+	for {
+		select {
+		case <-c.errCh:
+		default:
+			break drain
+		}
+	}
 
 	if fn != nil {
 		return fn(ctx)
